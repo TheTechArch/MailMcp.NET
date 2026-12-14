@@ -62,7 +62,10 @@ public static class TextExtractor
         return new ExtractedText(text, cut, quotedRemoved, hidden, invisible, unknownCharset);
     }
 
-    public static bool HasQuoted(string text) => RemoveQuoted(text).Item2;
+    /// <summary>Also finds the style of Outlook, which repeats the headers instead of marking each line.</summary>
+    public static bool HasQuoted(string text) => text.Split('\n').Any(l => l.StartsWith('>') || QuotedHeaders.Any(l.StartsWith));
+
+    private static readonly string[] QuotedHeaders = ["From: ", "Fra: ", "Von: ", "De : ", "De: ", "Från: "];
 
     private static (Encoding, bool Unknown) EncodingFor(string? charset)
     {

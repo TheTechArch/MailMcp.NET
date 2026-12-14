@@ -60,13 +60,18 @@ internal static class DraftText
                 body = $"{body.TrimEnd()}\n\n{ForwardedText(original)}".TrimStart('\n');
                 if (TextExtractor.HasQuoted(original.Text.Text))
                 {
-                    warnings.Add("The forwarded text includes earlier messages of the conversation, which the new recipients will see. Tell the user.");
+                    warnings.Add("The forwarded text seems to include earlier messages of the conversation, which the new recipients will see. Tell the user.");
                 }
 
                 if (original.Text.Cut)
                 {
                     warnings.Add("The original is very long, so its text is not complete in the draft.");
                 }
+            }
+
+            if (original.TooManyParts)
+            {
+                warnings.Add("The original has so many parts that some of its attachments may be missing in the draft. The user can forward it from their mail program instead.");
             }
 
             if (!request.IncludeOriginalAttachments && original.Attachments.Count(a => !a.Inline) is > 0 and var left)
@@ -164,6 +169,11 @@ internal static class DraftText
             var type = ContentType.TryParse(file.Type, out var parsed) && !parsed.IsMimeType("multipart", "*") && !parsed.IsMimeType("message", "*")
                 ? new ContentType(parsed.MediaType, parsed.MediaSubtype)
                 : new ContentType("application", "octet-stream");
+            if (type.IsMimeType("text", "*") && file.Charset is { Length: > 0 and <= 40 } charset && charset.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':'))
+            {
+                type.Charset = charset;
+            }
+
             all.Add(new MimePart(type)
             {
                 Content = new MimeContent(new MemoryStream(file.Content)),
@@ -208,9 +218,11 @@ internal static class DraftText
     {
         var people = original.People;
         var subject = TextExtractor.RemoveInvisible(original.Subject.ReplaceLineEndings(" "), out _);
-        var when = original.Received.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        var when = original.Sent is { } sent
+            ? "Date: " + sent.ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)
+            : "Received: " + original.Received.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture);
         static string List(IEnumerable<MailboxAddress> all) => string.Join(", ", all.Select(a => Clean(a).ToString()));
-        return $"---\nFrom: {List(people.From)}\nDate: {when}\nSubject: {subject}\nTo: {List(people.To)}\n"
+        return $"---\nFrom: {List(people.From)}\n{when}\nSubject: {subject}\nTo: {List(people.To)}\n"
             + (people.Cc.Count > 0 ? $"Cc: {List(people.Cc)}\n" : "") + "\n" + original.Text.Text + (original.Text.Cut ? "\n[...]" : "");
     }
 

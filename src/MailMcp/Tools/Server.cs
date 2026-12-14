@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.Json;
 using MailMcp.Accounts;
 using MailMcp.Mail;
 using MailMcp.Policy;
@@ -51,12 +52,18 @@ internal static class Server
         if (Anyone(Capability.Draft))
         {
             Add("mail_create_draft", tools.CreateDraft, readOnly: false,
-                movesFiles: call => call?.Arguments?.Keys.Any(k => k is "attachments" or "includeOriginalAttachments") == true);
+                movesFiles: DraftHasFiles);
         }
 
         await using var server = McpServer.Create(transport, options);
         await server.RunAsync(ct);
     }
+
+    /// <summary>By value, because some clients send every argument, also empty ones.</summary>
+    private static bool DraftHasFiles(CallToolRequestParams? call) =>
+        call?.Arguments is { } given
+        && ((given.TryGetValue("attachments", out var names) && names is { ValueKind: JsonValueKind.Array } && names.GetArrayLength() > 0)
+            || (given.TryGetValue("includeOriginalAttachments", out var include) && include.ValueKind == JsonValueKind.True));
 
     public static string Version =>
         typeof(Server).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0";

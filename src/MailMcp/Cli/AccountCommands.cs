@@ -121,12 +121,26 @@ internal sealed class AccountCommands(IVault vault)
         }
 
         vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
-            ? [.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)]
+            ? CheckedTogether([.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)], account.Tag, capability)
             : throw NoSuchAccount());
         Console.WriteLine();
         Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
         Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
         return 0;
+    }
+
+    /// <summary>Checked again when saving, because the questions take time and another window may have been faster.</summary>
+    internal static IReadOnlyList<Account> CheckedTogether(IReadOnlyList<Account> accounts, string tag, Capability capability)
+    {
+        var withOutbox = accounts.Where(a => a.OutboxFolder is not null && (capability == Capability.Download || (capability == Capability.Attach && a.Tag == tag)));
+        if (withOutbox.Any(a => Outbox.OverlapProblem(a.OutboxFolder!, a, accounts) is not null))
+        {
+            throw new MailError("invalid_argument", "The folder was taken by another account meanwhile. Nothing was saved. Try again with another folder.");
+        }
+
+        return capability == Capability.Attach && !accounts.First(a => a.Tag == tag).Capabilities.HasFlag(Capability.Draft)
+            ? throw new MailError("invalid_argument", "Drafts are no longer allowed for this account. Allow those first.")
+            : accounts;
     }
 
     /// <summary>Takes only what was asked about, because another command may have changed the rest meanwhile.</summary>
@@ -187,19 +201,32 @@ internal sealed class AccountCommands(IVault vault)
         var suggestion = account.OutboxFolder
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "mailmcp-outbox", account.Alias);
         Console.WriteLine("Press Enter to use the suggested folder, or type another one.");
-        var folder = Ask("Folder for files to attach", suggestion, v => PathProblem(v) ?? Outbox.OverlapProblem(v, account, all)
-            ?? (v != suggestion && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : OutboxProblem(v)));
-        return account with { OutboxFolder = Outbox.RealPath(folder) };
+        string? real = null;
+        Ask("Folder for files to attach", suggestion, v => PathProblem(v) ?? Outbox.OverlapProblem(v, account, all)
+            ?? (v != suggestion && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : OutboxProblem(v, out real)));
+        return account with { OutboxFolder = real };
     }
 
-    internal static string? OutboxProblem(string folder)
+    /// <param name="real">Found before the question, so that what is saved is what the user was asked about.</param>
+    private static string? OutboxProblem(string folder, out string? real)
     {
+        real = null;
         try
         {
             Directory.CreateDirectory(folder);
-            var count = Directory.EnumerateFiles(folder).Count();
-            return Outbox.RealPath(folder) is null ? "That folder is not on this computer. Choose another one."
-                : count > 0 && Ask($"  There are already {count} files in this folder, and the AI could attach them.{Environment.NewLine}  Use it? (y/n)", null, v => v is "y" or "n" ? null : "Type y or n.") == "n"
+            real = Outbox.RealPath(folder);
+            if (real is null)
+            {
+                return "That folder is not on this computer. Choose another one.";
+            }
+
+            if (real != Path.GetFullPath(folder).TrimEnd('\\'))
+            {
+                Console.WriteLine($"  The folder is really at {real}");
+            }
+
+            var count = Directory.EnumerateFiles(real).Count();
+            return count > 0 && Ask($"  There are already {count} files in this folder, and the AI could attach them.{Environment.NewLine}  Use it? (y/n)", null, v => v is "y" or "n" ? null : "Type y or n.") == "n"
                     ? "Then give another folder." : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -214,7 +241,9 @@ internal sealed class AccountCommands(IVault vault)
 
     internal static string? PathProblem(string folder)
     {
-        if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal))
+        // Made full first, because //server/share is a network folder too. This touches no disk and no network.
+        if (!Path.IsPathFullyQualified(folder) || Path.GetFullPath(folder).StartsWith(@"\\", StringComparison.Ordinal)
+            || new DriveInfo(folder[..1]).DriveType == DriveType.Network)
         {
             return @"Give a full path on this computer, such as C:\Users\you\Downloads\mailmcp.";
         }

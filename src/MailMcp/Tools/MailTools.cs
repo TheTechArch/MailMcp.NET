@@ -276,29 +276,45 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             Attachments = attachments is { Length: > 0 } ? attachments : null, IncludeOriginalAttachments = includeOriginalAttachments,
         }, ct);
 
+        // Addresses are never shortened. Names give way, and in the end only the number of files is left.
+        foreach (var (people, names) in new[] { (40, 150), (40, 40), (10, 20) })
+        {
+            var answer = Describe(outcome, people, names);
+            if (Answer.SizeOf(answer) <= Answer.MaxBytes)
+            {
+                return Answer.Json(answer);
+            }
+        }
+
+        return Answer.Json(Describe(outcome, 0, 0));
+    }
+
+    private static object Describe(DraftOutcome outcome, int personLength, int fileLength)
+    {
         var message = outcome.Message;
-        return Answer.Json(new
+        return new
         {
             draftId = outcome.Entry.DraftId,
             @ref = outcome.Entry.Ref,
             account = outcome.Account,
             savedTo = outcome.Entry.Folder,
             repeated = message is null,
-            warnings = outcome.Warnings,
+            attachmentCount = outcome.Entry.FileCount,
+            warnings = outcome.Entry.Warnings ?? [],
             untrusted = message is null ? null : new
             {
-                to = People(message.To),
-                cc = People(message.Cc),
+                to = People(message.To, personLength),
+                cc = People(message.Cc, personLength),
                 subject = Line(message.Subject ?? "", 300),
-                attachments = outcome.Files.Count == 0 ? null
-                    : outcome.Files.Select(f => new { name = Line(f.Name, 150), size = f.Content.Length, from = f.FromOriginal ? "original email" : "folder" }),
+                attachments = outcome.Files.Count == 0 || fileLength == 0 ? null
+                    : outcome.Files.Select(f => new { name = Line(f.Name, fileLength), size = f.Content.Length, from = f.FromOriginal ? "original email" : "folder" }),
             },
-        });
+        };
     }
 
     /// <summary>The address is never shortened, because the user relies on it. A long name must not push it out.</summary>
-    private static IEnumerable<object> People(MimeKit.InternetAddressList list) =>
-        list.Mailboxes.Select(a => new { address = a.Address, name = string.IsNullOrEmpty(a.Name) ? null : Line(a.Name, 40) });
+    private static IEnumerable<object> People(MimeKit.InternetAddressList list, int nameLength) =>
+        list.Mailboxes.Select(a => new { address = a.Address, name = string.IsNullOrEmpty(a.Name) || nameLength == 0 ? null : Line(a.Name, nameLength) });
 
     private static object Entry(FoundMessage m, string? duplicateOf) => new
     {

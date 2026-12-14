@@ -156,6 +156,7 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     [InlineData("run.EXE. ")]
     [InlineData("invoice.pdf.js")]
     [InlineData("run.exe:stream.pdf")]
+    [InlineData("a.j\u200Bs")]
     [InlineData("x.lnk")]
     public void Programs_are_refused_by_name(string name) =>
         Assert.Equal("type_refused", Assert.Throws<MailError>(() => FileNames.SafeExtension(name, "application/pdf")).Code);
@@ -164,7 +165,7 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     [InlineData("a.PDF", "x/y", "pdf")]
     [InlineData("CON", "image/png", "png")]
     [InlineData("a.html", "text/html", "bin")]
-    [InlineData("a.p\u202Edf", "x/y", "bin")]
+    [InlineData("a.p\u202Edf", "x/y", "pdf")]
     [InlineData(null, "message/rfc822", "eml")]
     public void Other_names_give_a_safe_extension(string? name, string type, string expected) =>
         Assert.Equal(expected, FileNames.SafeExtension(name, type));

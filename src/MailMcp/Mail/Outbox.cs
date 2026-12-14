@@ -7,7 +7,8 @@ using MimeKit;
 namespace MailMcp.Mail;
 
 /// <param name="FromOriginal">Taken from the forwarded email, so the name was chosen by its sender.</param>
-public sealed record DraftFile(string Name, string Type, byte[] Content, bool FromOriginal);
+/// <param name="Charset">Only for text from an email. Without it the recipient may see wrong letters.</param>
+public sealed record DraftFile(string Name, string Type, byte[] Content, bool FromOriginal, string? Charset = null);
 
 /// <summary>
 /// Files on this computer that may be attached: only those directly in the folder the user chose (SEC-12). Otherwise
@@ -21,10 +22,11 @@ internal static class Outbox
     public const long MaxBytes = 25 * 1024 * 1024;
 
     /// <param name="all">Every account, because the outbox must be kept apart from the folders of all of them.</param>
-    public static IReadOnlyList<DraftFile> Read(Account account, IReadOnlyList<Account> all, IReadOnlyList<string> names)
+    public static IReadOnlyList<DraftFile> Read(Account account, IReadOnlyList<Account> all, IReadOnlyList<string> names, CancellationToken ct)
     {
         // The real path was saved when the user chose the folder. It differs if a link has taken its place.
-        if (account.OutboxFolder is not { } folder || !string.Equals(RealPath(folder), folder, StringComparison.OrdinalIgnoreCase)
+        // Compared exactly, because Windows can have folders that differ only in case.
+        if (account.OutboxFolder is not { } folder || RealPath(folder) != folder
             || OverlapProblem(folder, account, all) is not null)
         {
             throw new MailError("outbox_unusable",
@@ -35,6 +37,7 @@ internal static class Outbox
         var room = MaxBytes;
         foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            ct.ThrowIfCancellationRequested();
             var file = ReadOne(folder, name, room);
             room -= file.Content.Length;
             files.Add(file);
@@ -54,7 +57,7 @@ internal static class Outbox
             // Opened once. What is checked below is what is read, and nobody can write to it meanwhile.
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (!GetFileInformationByHandle(file.SafeFileHandle, out var info) || info.Links != 1
-                || RealPath(file.SafeFileHandle) is not { } real || !string.Equals(Path.GetDirectoryName(real), folder, StringComparison.OrdinalIgnoreCase))
+                || RealPath(file.SafeFileHandle) is not { } real || Path.GetDirectoryName(real) != folder)
             {
                 throw new MailError("attachment_not_in_outbox", "This file is a link to a file that is also somewhere else, so it is not attached. The user can put a real copy in the folder.");
             }
@@ -89,9 +92,31 @@ internal static class Outbox
 
     public static bool Overlap(string a, string b)
     {
-        static string Full(string path) => (RealPath(path) ?? Path.GetFullPath(path)).TrimEnd('\\') + "\\";
-        var (first, second) = (Full(a), Full(b));
+        if (Place(a) is not { } first || Place(b) is not { } second)
+        {
+            // For example a network drive, which may lead to the same folder.
+            return true;
+        }
+
         return first.StartsWith(second, StringComparison.OrdinalIgnoreCase) || second.StartsWith(first, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Where a folder is or would be created, with a separator at the end. Null when that cannot be told although it,
+    /// or a folder above it, exists.
+    /// </summary>
+    private static string? Place(string path)
+    {
+        var full = Path.GetFullPath(path);
+        for (var existing = full; existing is not null; existing = Path.GetDirectoryName(existing))
+        {
+            if (Directory.Exists(existing))
+            {
+                return RealPath(existing) is { } real ? Path.Combine(real, Path.GetRelativePath(existing, full) is var rest and not "." ? rest : "").TrimEnd('\\') + "\\" : null;
+            }
+        }
+
+        return full.TrimEnd('\\') + "\\";
     }
 
     /// <summary>Where a folder really is, after all links. Null when it does not exist or is not on this computer.</summary>

@@ -58,8 +58,8 @@ A new account can only be read. Allow more for each account, here one called `wo
 
 - **Attachments:** at most 25 MB per file. Programs and scripts are refused. Files get a name made by the program, and file types it does not know end in `.bin`.
 - **Drafts:** plain text. Check recipients, text and attachments before sending. An email the assistant read may have misled it.
-- **Files to attach:** only files directly in the folder you chose, not in folders below it, at most 25 MB together. Put in only what you want to send. An assistant that can write files on your computer can also put files there.
-- **Forwarding:** needs only `draft`. The attachments of the original can be sent on without being saved on your computer. Programs and embedded images are left out.
+- **Files to attach:** only files directly in the folder you chose, not in folders below it, at most 20 files and 25 MB together. Put in only what you want to send. An assistant that can write files on your computer can also put files there.
+- **Forwarding:** needs `read` and `draft`, but not `attach`. The attachments of the original can be sent on without being saved on your computer. Programs and embedded images are left out. The result is plain text.
 
 To build a new version, first close the Claude Code sessions that use it, because Windows locks a running program.
 

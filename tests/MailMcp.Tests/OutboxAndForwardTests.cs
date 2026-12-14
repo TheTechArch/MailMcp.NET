@@ -71,7 +71,7 @@ public sealed class OutboxAndForwardTests : IAsyncDisposable
     private void AddOriginal(string parts = "", string text = "Original text") => _mail.Folders["INBOX"].Messages.Add(new FakeMessage
     {
         Uid = 1,
-        Raw = "From: Kari <kari@example.com>\r\nTo: work@example.com\r\nCc: per@example.com\r\nSubject: Prices\r\nMessage-ID: <orig@example.com>\r\nReferences: <first@example.com>\r\n"
+        Raw = "Date: Mon, 7 Dec 2026 23:30:00 -0500\r\nFrom: Kari <kari@example.com>\r\nTo: work@example.com\r\nCc: per@example.com\r\nSubject: Prices\r\nMessage-ID: <orig@example.com>\r\nReferences: <first@example.com>\r\n"
             + $"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n{parts}--b--\r\n",
     });
 
@@ -256,6 +256,37 @@ public sealed class OutboxAndForwardTests : IAsyncDisposable
 
         await session.CallAsync("mail_create_draft", New("prisliste æøå.pdf"));
         Assert.Single(Saved);
+
+        // An empty list is not a file.
+        Assert.Equal("unknown_outcome", await session.ErrorAsync("mail_create_draft",
+            new { requestId = "request-2", kind = "new", account = "work", to = new[] { "kari@example.com" }, subject = "s", body = "x", attachments = Array.Empty<string>(), includeOriginalAttachments = false }));
+    }
+
+    [Fact]
+    public async Task Long_file_names_never_make_the_answer_too_long()
+    {
+        var names = Enumerable.Range(10, 20).Select(i => string.Concat(Enumerable.Repeat("😀", 70)) + i + ".txt").ToArray();
+        foreach (var name in names)
+        {
+            Put(name, "x");
+        }
+
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", New(names));
+
+        Assert.True(Encoding.UTF8.GetByteCount(answer.GetRawText()) <= Answer.MaxBytes);
+        Assert.Equal(20, answer.GetProperty("attachmentCount").GetInt32());
+        Assert.Equal(20, Draft().Attachments.Count());
+    }
+
+    [Fact]
+    public async Task Drafts_with_files_wait_for_each_other_and_all_are_saved()
+    {
+        await using var session = await StartAsync();
+        await Task.WhenAll(Enumerable.Range(1, 5).Select(i => session.CallAsync("mail_create_draft",
+            new { requestId = $"request-{i}", kind = "new", account = "work", to = new[] { "kari@example.com" }, subject = "s", body = "x", attachments = new[] { "prisliste æøå.pdf" } })));
+        Assert.Equal(5, Saved.Count);
     }
 
     [Fact]
@@ -278,7 +309,28 @@ public sealed class OutboxAndForwardTests : IAsyncDisposable
         Assert.NotNull(Outbox.OverlapProblem(Path.Combine(_root, "downloads", "x"), account, [account]));
         Assert.NotNull(Outbox.OverlapProblem(_outbox, account, [account, Account() with { Alias = "other", Tag = "other2" }]));
         Assert.Null(Outbox.OverlapProblem(_outbox, account, [account]));
+        Junction(Path.Combine(_root, "link"), _outbox);
+        Assert.NotNull(Outbox.OverlapProblem(_outbox, account, [account with { DownloadFolder = Path.Combine(_root, "link", "not yet there") }]));
+        Directory.Delete(Path.Combine(_root, "link"));
         Assert.Null(Outbox.OverlapProblem(_outbox + "2", Account(), [Account() with { DownloadFolder = null }]));
+    }
+
+    [Theory]
+    [InlineData("//server/share/x")]
+    [InlineData("/\\server/share/x")]
+    [InlineData("\\\\?\\C:\\x")]
+    public void Network_folders_are_refused_however_they_are_written(string folder) => Assert.NotNull(AccountCommands.PathProblem(folder));
+
+    [Fact]
+    public void Folder_taken_meanwhile_is_not_saved()
+    {
+        var mine = Account();
+        var other = Account(Capability.Read) with { Alias = "other", Tag = "other2", OutboxFolder = null, DownloadFolder = _outbox };
+
+        Assert.Throws<MailError>(() => AccountCommands.CheckedTogether([mine, other], mine.Tag, Capability.Attach));
+        Assert.Throws<MailError>(() => AccountCommands.CheckedTogether([mine, other], other.Tag, Capability.Download));
+        Assert.Throws<MailError>(() => AccountCommands.CheckedTogether([mine with { Capabilities = Capability.Attach }], mine.Tag, Capability.Attach));
+        Assert.Single(AccountCommands.CheckedTogether([mine], mine.Tag, Capability.Attach));
     }
 
     [Fact]
@@ -304,7 +356,7 @@ public sealed class OutboxAndForwardTests : IAsyncDisposable
         Assert.Equal("ola@example.com", Assert.Single(draft.To.Mailboxes).Address);
         Assert.Empty(draft.Cc);
         var text = draft.TextBody!.ReplaceLineEndings("\n");
-        Assert.StartsWith("See below\n\n---\nFrom: \"Kari\" <kari@example.com>\nDate: ", text);
+        Assert.StartsWith("See below\n\n---\nFrom: \"Kari\" <kari@example.com>\nDate: 2026-12-07 23:30 -05:00\nSubject: ", text);
         Assert.Contains("\nSubject: Prices\nTo: work@example.com\nCc: per@example.com\n\nOriginal text", text);
         Assert.Equal(["first@example.com", "orig@example.com"], draft.References);
         Assert.Null(draft.InReplyTo);
@@ -347,6 +399,137 @@ public sealed class OutboxAndForwardTests : IAsyncDisposable
 
         Assert.Contains("> Confidential question", Draft().TextBody);
         Assert.Contains("earlier messages", answer.GetProperty("warnings")[0].GetString());
+    }
+
+    [Theory]
+    [InlineData("> Confidential question\r\n> second line")]
+    [InlineData("Yes.\r\n\r\nFra: Per <per@example.com>\r\nSendt: 1. desember\r\n\r\nConfidential question")]
+    public async Task Other_styles_of_earlier_messages_give_a_warning_too(string text)
+    {
+        AddOriginal(text: text);
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", Forward(session));
+
+        Assert.Contains("earlier messages", answer.GetProperty("warnings")[0].GetString());
+    }
+
+    [Fact]
+    public async Task Hidden_character_cannot_disguise_a_script()
+    {
+        _mail.Utf8Structure = true;
+        AddOriginal(Part("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=utf-8''invoice.j%E2%80%8Bs", [1]));
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", Forward(session, files: true));
+
+        Assert.Empty(Draft().Attachments);
+        Assert.Contains("1 attachments of the original are programs", answer.GetProperty("warnings")[0].GetString());
+    }
+
+    [Fact]
+    public async Task Type_comes_from_the_checked_name_and_text_keeps_its_letters()
+    {
+        AddOriginal(File_("doc.pdf", [1], "application/x-javascript")
+            + Part("Content-Type: text/plain; charset=iso-8859-1\r\nContent-Disposition: attachment; filename=\"a.txt\"", [0xE6, 0xF8]));
+        await using var session = await StartAsync();
+
+        await session.CallAsync("mail_create_draft", Forward(session, files: true));
+
+        var files = Draft().Attachments.Cast<MimePart>().ToList();
+        Assert.Equal("application/pdf", files[0].ContentType.MimeType);
+        Assert.Equal("æø", ((TextPart)files[1]).Text);
+        Assert.Equal("iso-8859-1", files[1].ContentType.Charset);
+    }
+
+    [Theory]
+    [InlineData(Capability.Read)]
+    [InlineData(Capability.Draft)]
+    [InlineData(Capability.Attach)]
+    public async Task Permission_withdrawn_while_the_original_is_read_stops_the_draft(Capability withdrawn)
+    {
+        AddOriginal();
+        await using var session = await StartAsync();
+        _mail.OnCommand = verb =>
+        {
+            if (verb == "UID FETCH" && _mail.Commands.Last().Contains("BODY.PEEK[1]"))
+            {
+                session.Vault.Accounts[0] = session.Vault.Accounts[0] with { Capabilities = All & ~withdrawn };
+            }
+        };
+
+        Assert.Equal("not_permitted", await session.ErrorAsync("mail_create_draft", Forward(session, attachments: ["prisliste æøå.pdf"])));
+        Assert.Empty(Saved);
+
+        // Nothing was reserved, so the same request works once it is allowed again.
+        _mail.OnCommand = null;
+        session.Vault.Accounts[0] = session.Vault.Accounts[0] with { Capabilities = All };
+        Assert.False((await session.CallAsync("mail_create_draft", Forward(session, attachments: ["prisliste æøå.pdf"]))).GetProperty("repeated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Permission_withdrawn_while_connecting_stops_the_draft()
+    {
+        await using var session = await StartAsync();
+        _mail.OnCommand = verb =>
+        {
+            if (verb == "AUTHENTICATE")
+            {
+                session.Vault.Accounts[0] = session.Vault.Accounts[0] with { Capabilities = Capability.Read };
+            }
+        };
+
+        Assert.Equal("not_permitted", await session.ErrorAsync("mail_create_draft", New()));
+        Assert.Empty(Saved);
+    }
+
+    [Fact]
+    public async Task Limit_on_files_counts_both_kinds_but_not_programs()
+    {
+        AddOriginal(string.Concat(Enumerable.Range(0, 20).Select(i => File_($"o{i}.pdf", [1]))) + File_("tool.exe", new byte[30_000]));
+        await using var session = await StartAsync();
+
+        Assert.Equal("too_large", await session.ErrorAsync("mail_create_draft", Forward(session, files: true, attachments: ["prisliste æøå.pdf"])));
+        await session.CallAsync("mail_create_draft", Forward(session, files: true));
+        Assert.Equal(20, Draft().Attachments.Count());
+    }
+
+    [Fact]
+    public async Task Forward_with_nothing_in_it_is_refused()
+    {
+        AddOriginal(File_("tool.exe", [1]));
+        await using var session = await StartAsync();
+
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_create_draft", Forward(session, files: true, text: false, body: "")));
+        Assert.Empty(Saved);
+    }
+
+    [Fact]
+    public async Task Lost_answer_gives_one_draft_and_the_same_warnings_again()
+    {
+        AddOriginal(File_("tool-marker.exe", [1]) + File_("a.pdf", [1]));
+        await using var session = await StartAsync();
+
+        _mail.LoseAppendAnswer = true;
+        await session.RawAsync("mail_create_draft", Forward(session, files: true));
+        var answer = await session.CallAsync("mail_create_draft", Forward(session, files: true));
+
+        Assert.Single(Saved);
+        Assert.True(answer.GetProperty("repeated").GetBoolean());
+        Assert.Contains("programs", answer.GetProperty("warnings")[0].GetString());
+        Assert.Equal(1, answer.GetProperty("attachmentCount").GetInt32());
+        Assert.DoesNotContain("marker", File.ReadAllText(Path.Combine(_root, "journal", "drafts.json")));
+    }
+
+    [Fact]
+    public async Task Email_with_too_many_parts_gives_a_warning()
+    {
+        AddOriginal(string.Concat(Enumerable.Range(0, 510).Select(i => Part("Content-Type: image/png\r\nContent-ID: <x>", [1]))));
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", Forward(session));
+
+        Assert.Contains("so many parts", answer.GetProperty("warnings")[0].GetString());
     }
 
     [Fact]

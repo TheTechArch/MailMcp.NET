@@ -4,6 +4,7 @@ using MailMcp.Accounts;
 using MailMcp.Content;
 using MailMcp.Policy;
 using MimeKit;
+using MimeKit.Utils;
 
 namespace MailMcp.Mail;
 
@@ -16,7 +17,7 @@ public sealed record People(
 /// <param name="ReplyTo">Only when it differs from the sender.</param>
 public sealed record MessageText(
     MessageRef Ref, DateTimeOffset Received, string From, string To, string Cc, string? ReplyTo, string Subject,
-    ExtractedText Text, IReadOnlyList<AttachmentInfo> Attachments, IReadOnlyDictionary<string, string> Headers, People People, bool InSent, bool TooManyParts);
+    ExtractedText Text, IReadOnlyList<AttachmentInfo> Attachments, IReadOnlyDictionary<string, string> Headers, People People, bool InSent, bool TooManyParts, DateTimeOffset? Sent);
 
 /// <summary>Reads one message without marking it as read.</summary>
 public sealed class Reader(Gate gate, Connections connections)
@@ -29,7 +30,7 @@ public sealed class Reader(Gate gate, Connections connections)
 
     private static readonly FetchRequest Fields = new(
         MessageSummaryItems.UniqueId | MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure,
-        [HeaderId.From, HeaderId.To, HeaderId.Cc, HeaderId.Subject, .. OnRequest]);
+        [HeaderId.From, HeaderId.To, HeaderId.Cc, HeaderId.Subject, HeaderId.Date, .. OnRequest]);
 
     /// <summary>Checks every account before anything is read.</summary>
     public IReadOnlyList<(MessageRef Ref, Grant Grant)> Demand(IEnumerable<MessageRef> refs) =>
@@ -65,7 +66,8 @@ public sealed class Reader(Gate gate, Connections connections)
                 Header(HeaderId.Subject), text, [.. Parts.Attachments(summary)],
                 OnRequest.Where(id => Header(id).Length > 0).ToDictionary(id => id.ToHeaderName(), id => Header(id).Trim()), people,
                 InSent: await IsSentFolderAsync(client, reference.Folder, people, grant.Account, token),
-                TooManyParts: summary.BodyParts.Skip(Parts.Max).Any());
+                TooManyParts: summary.BodyParts.Skip(Parts.Max).Any(),
+                Sent: DateUtils.TryParse(Header(HeaderId.Date), out var sent) ? sent : null);
         }, ct);
 
     private static List<MailboxAddress> Addresses(IMessageSummary summary, HeaderId id) =>

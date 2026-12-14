@@ -34,7 +34,8 @@ internal static class FileNames
     public static string SafeExtension(string? name, string type)
     {
         // Windows ignores dots and spaces at the end, so "a.exe. " is "a.exe". A colon starts an alternate stream.
-        var parts = (name ?? "").Split(':').Select(p => p.Trim().TrimEnd('.', ' ')).ToList();
+        // A character that shows nothing could hide the real ending from this check.
+        var parts = Content.TextExtractor.RemoveInvisible(name ?? "", out _).Split(':').Select(p => p.Trim().TrimEnd('.', ' ')).ToList();
         var extensions = parts.Select(p => p.LastIndexOf('.') is var dot and >= 0 ? p[(dot + 1)..].Trim().ToLowerInvariant() : "").ToList();
         if (extensions.Any(Refused.Contains))
         {

@@ -22,6 +22,9 @@ public sealed record SaveOutcome(
 public sealed class Attachments(Gate gate, Connections connections)
 {
     internal const int MaxFiles = 30;
+    /// <summary>One at a time, because the files of a draft are held in memory until it is saved.</summary>
+    internal SemaphoreSlim DraftWithFiles { get; } = new(1);
+
     private const long MaxCallBytes = 100 * 1024 * 1024;
     private const int ChunkBytes = 1024 * 1024;
 
@@ -154,34 +157,33 @@ public sealed class Attachments(Gate gate, Connections connections)
     /// Fetches the attachments of an email that is being forwarded. They go from the mailbox to a draft in the same
     /// mailbox and never to the disk.
     /// </summary>
-    /// <param name="room">How many bytes the draft has left.</param>
+    /// <param name="count">How many files the draft has room for.</param>
+    /// <param name="room">How many bytes the draft has room for.</param>
     /// <returns>The files, and how many programs and embedded images were left out.</returns>
     public Task<(IReadOnlyList<DraftFile> Files, int Programs, int Embedded)> FetchAsync(
-        MessageRef reference, Grant grant, long room, CancellationToken ct) =>
+        MessageRef reference, Grant grant, int count, long room, CancellationToken ct) =>
         connections.RunAsync(grant, async (client, token) =>
         {
             var (folder, summary) = await Folders.OpenMessageAsync(client, reference, Structure, token);
             var all = Parts.Attachments(summary).ToList();
             var wanted = all.Where(a => !a.Inline).ToList();
-            if (wanted.Count > MaxFiles || wanted.Sum(a => a.Size) > room * 11 / 10)
+
+            // Programs are left out first, so that they do not use up the room.
+            var usable = wanted.Select(a => (Attachment: a, Extension: Extension(a))).Where(a => a.Extension is not null).ToList();
+            if (usable.Count > count)
             {
-                throw wanted.Count > MaxFiles ? new MailError("too_large", $"The email has more than {MaxFiles} attachments. The user can forward it from their mail program.") : Outbox.TooLarge();
+                throw new MailError("too_large", $"A draft can have at most {Outbox.MaxFiles} files. Leave some out, or ask the user to forward the email from their mail program.");
+            }
+
+            if (usable.Sum(a => a.Attachment.Size) > room * 11 / 10)
+            {
+                throw Outbox.TooLarge();
             }
 
             var files = new List<DraftFile>();
             var left = room;
-            foreach (var attachment in wanted)
+            foreach (var (attachment, extension) in usable)
             {
-                string extension;
-                try
-                {
-                    extension = FileNames.SafeExtension(attachment.Name, attachment.Type);
-                }
-                catch (MailError)
-                {
-                    continue;
-                }
-
                 using var content = new MemoryStream();
                 var part = summary.BodyParts.First(p => Parts.Number(p) == attachment.Part);
                 await CopyPartAsync(folder, new UniqueId(reference.UidValidity, reference.Uid), part, data =>
@@ -201,12 +203,28 @@ public sealed class Attachments(Gate gate, Connections connections)
                 }
 
                 left -= bytes.Length;
+
+                // The type follows from the checked extension. The sender's own could call a document a script.
                 files.Add(new DraftFile(
-                    FileNames.ForRecipient(attachment.Name) ?? $"attachment-{attachment.Part}.{extension}", attachment.Type, bytes, FromOriginal: true));
+                    FileNames.ForRecipient(attachment.Name) ?? $"attachment-{attachment.Part}.{extension}",
+                    MimeTypes.GetMimeType("x." + extension), bytes, FromOriginal: true, part.ContentType.Charset));
             }
 
             return ((IReadOnlyList<DraftFile>)files, wanted.Count - files.Count, all.Count - wanted.Count);
         }, ct, files: true);
+
+    /// <summary>Null for programs and scripts.</summary>
+    private static string? Extension(AttachmentInfo attachment)
+    {
+        try
+        {
+            return FileNames.SafeExtension(attachment.Name, attachment.Type);
+        }
+        catch (MailError)
+        {
+            return null;
+        }
+    }
 
     private static IMimeDecoder DecoderFor(string? transferEncoding)
     {
