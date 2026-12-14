@@ -113,6 +113,7 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Download => AskDownloadFolder(account, all),
             Capability.Draft => await AskDraftsAsync(account, ct),
             Capability.Attach => AskOutboxFolder(account, all),
+            Capability.Organize or Capability.Trash => await AskSpecialFoldersAsync(account, capability, ct),
             _ => account,
         };
         if (changed is null)
@@ -152,6 +153,14 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
             Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
             Capability.Attach => allowed with { OutboxFolder = answered.OutboxFolder },
+
+            // Saying that there is no folder for drafts must not stop drafts that were allowed before.
+            Capability.Trash => allowed with { TrashFolder = answered.TrashFolder, DraftsFolder = answered.DraftsFolder ?? saved.DraftsFolder },
+            Capability.Organize => allowed with
+            {
+                SentFolder = answered.SentFolder, DraftsFolder = answered.DraftsFolder ?? saved.DraftsFolder, JunkFolder = answered.JunkFolder,
+                TrashFolder = answered.TrashFolder ?? saved.TrashFolder, ArchiveFolder = answered.ArchiveFolder,
+            },
             _ => allowed,
         };
     }
@@ -300,13 +309,57 @@ internal sealed class AccountCommands(IVault vault)
         return account with { DraftsFolder = folder, DisplayName = name };
     }
 
+    private static async Task<Account?> AskSpecialFoldersAsync(Account account, Capability capability, CancellationToken ct)
+    {
+        Console.WriteLine(capability == Capability.Trash
+            ? "The AI may then move emails to Trash. It cannot empty Trash, but your mail host may do so after some time."
+            : "The AI may then mark emails as read or flagged, move them between folders, and create folders. It cannot delete.");
+        Console.WriteLine("An email the AI read may mislead it, so look now and then at what it has done.");
+        Console.WriteLine();
+        if (await FoldersAsync(account, ct) is not { } folders)
+        {
+            return null;
+        }
+
+        Console.WriteLine();
+        var changed = account with
+        {
+            TrashFolder = AskSpecialFolder(folders, "trash", "Trash folder", account.TrashFolder, required: capability == Capability.Trash),
+            DraftsFolder = AskSpecialFolder(folders, "drafts", "Folder for drafts", account.DraftsFolder, required: false),
+        };
+        return capability == Capability.Trash ? changed : changed with
+        {
+            SentFolder = AskSpecialFolder(folders, "sent", "Folder for sent mail", account.SentFolder, required: false),
+            JunkFolder = AskSpecialFolder(folders, "junk", "Folder for spam", account.JunkFolder, required: false),
+            ArchiveFolder = AskSpecialFolder(folders, "archive", "Folder for the archive", account.ArchiveFolder, required: false),
+        };
+    }
+
+    /// <summary>Asks unless the server has said it, because these folders are protected and a wrong guess matters.</summary>
+    private static string? AskSpecialFolder(IReadOnlyList<FolderInfo> folders, string role, string what, string? earlier, bool required)
+    {
+        var usable = folders.Where(f => f.CanOpen && Printable(f.Path) == f.Path).ToList();
+        if (usable.FirstOrDefault(f => f.Role == role && !f.Guessed) is { } named)
+        {
+            Console.WriteLine($"{what}: {named.Path} (as your mail host says)");
+            return named.Path;
+        }
+
+        var suggestion = usable.FirstOrDefault(f => f.Path == earlier)?.Path ?? usable.FirstOrDefault(f => f.Role == role)?.Path ?? (required ? null : "-");
+        var answer = Ask(what + (required ? "" : ", or - if there is none"), suggestion,
+            v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "There is no such folder. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
+        return answer == "-" ? null : answer;
+    }
+
     private static Capability ParseCapability(string what) => what switch
     {
         "read" => Capability.Read,
         "download" => Capability.Download,
         "draft" => Capability.Draft,
         "attach" => Capability.Attach,
-        _ => throw MailError.InvalidArgument("The permission must be read, download, draft or attach."),
+        "organize" => Capability.Organize,
+        "trash" => Capability.Trash,
+        _ => throw MailError.InvalidArgument("The permission must be read, download, draft, attach, organize or trash."),
     };
 
     private static void RequireTerminal()

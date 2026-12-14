@@ -20,6 +20,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
     private readonly Search _search = new(gate, connections);
     private readonly Reader _reader = new(gate, connections);
     private readonly Attachments _attachments = new(gate, connections);
+    private readonly Organizer _organizer = new(connections, journal);
 
     [Description("List the configured email accounts and what you may do with each. Call this first if you do not know the account name.")]
     public CallToolResult ListAccounts() => Answer.Json(new
@@ -222,7 +223,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
     };
 
-    [Description("Save a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients and attachments the draft has.")]
+    [Description("Save a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients and attachments the draft has. To correct a draft you made, create a new one and move the old one to Trash with mail_trash, if you have that tool.")]
     public async Task<CallToolResult> CreateDraft(
         [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
         [Description("new, reply, reply_all or forward")] string kind,
@@ -287,6 +288,99 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         }
 
         return Answer.Json(Describe(outcome, 0, 0));
+    }
+
+    [Description("Mark up to 50 emails as read or unread, or flag or unflag them. The answer gives the previous state, for undoing it.")]
+    public async Task<CallToolResult> SetFlags(
+        [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
+        [Description("true marks as read, false as unread")] bool? read = null,
+        [Description("true flags, false removes the flag")] bool? flagged = null,
+        CancellationToken ct = default)
+    {
+        if (read is null && flagged is null)
+        {
+            throw MailError.InvalidArgument("Give read, flagged or both.");
+        }
+
+        var (grant, parsed) = ForChange(refs, Capability.Organize);
+        return Changes(await _organizer.SetFlagsAsync(grant, parsed, read, flagged, ct), null);
+    }
+
+    [Description("Move up to 50 emails to another folder, such as the archive, or from junk or Trash back to the inbox. The old refs stop working; use newRef, also for undoing the move. To remove emails, use mail_trash.")]
+    public async Task<CallToolResult> Move(
+        [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
+        [Description("inbox, archive, or a folder path exactly as in mail_list_folders")] string to,
+        CancellationToken ct = default)
+    {
+        var (grant, parsed) = ForChange(refs, Capability.Organize);
+        var (changes, target) = await _organizer.MoveAsync(grant, parsed, Term(to, nameof(to)) ?? throw MailError.InvalidArgument("Give the folder in to."), ct);
+        return Changes(changes, target);
+    }
+
+    [Description("Move up to 50 emails to Trash. The mail host may delete them for good after some time. Only for emails the user wants removed. In the Drafts folder it works only for drafts you made.")]
+    public async Task<CallToolResult> Trash(
+        [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
+        CancellationToken ct = default)
+    {
+        var (grant, parsed) = ForChange(refs, Capability.Trash);
+        var (changes, target) = await _organizer.TrashAsync(grant, parsed, ct);
+        return Changes(changes, target);
+    }
+
+    [Description("Create a mail folder. If it already exists, the answer says created: false.")]
+    public async Task<CallToolResult> CreateFolder(
+        [Description("Account name")] string account,
+        [Description("Name of the new folder, without a path")] string name,
+        [Description("Path of the folder to create it in. Left out: at the top")] string? parent = null,
+        CancellationToken ct = default)
+    {
+        var (path, created) = await _organizer.CreateFolderAsync(gate.Demand(account, Capability.Organize), name ?? "", Term(parent, nameof(parent)), ct);
+        return Answer.Json(new { account, folder = path, created });
+    }
+
+    private (Grant Grant, IReadOnlyList<MessageRef> Refs) ForChange(string[] refs, Capability capability)
+    {
+        if (refs is not { Length: >= 1 and <= Organizer.MaxMessages })
+        {
+            throw MailError.InvalidArgument($"Give 1 to {Organizer.MaxMessages} refs.");
+        }
+
+        List<MessageRef> parsed = [.. refs.Select(MessageRef.Parse).Distinct()];
+        if (parsed.DistinctBy(r => (r.Alias, r.Tag)).Count() > 1 || refs.Sum(r => r.Length) > 5000)
+        {
+            throw MailError.InvalidArgument("Give refs of one account only, and fewer of them if the folder names are long.");
+        }
+
+        return (gate.Demand(parsed[0], capability), parsed);
+    }
+
+    private static CallToolResult Changes(IReadOnlyList<Change> changes, string? target)
+    {
+        // When nothing at all was done for one reason, that is an error like any other.
+        if (changes.All(c => c.Outcome == "failed") && changes.Select(c => c.Reason!.NextStep).Distinct().Count() == 1)
+        {
+            throw changes[0].Reason!;
+        }
+
+        return Answer.Json(new
+        {
+            movedTo = target,
+            done = changes.Count(c => c.Outcome == "done"),
+            notDone = changes.Count(c => c.Outcome != "done"),
+            items = changes.Select(c => new
+            {
+                @ref = c.Ref.ToString(),
+                outcome = c.Outcome,
+                code = c.Reason?.Code,
+                newRef = c.NewRef,
+                previous = c.Previous is { } p ? new { read = p.Read, flagged = p.Flagged } : null,
+            }),
+
+            // Each explanation once, because many emails can have the same.
+            explanations = changes.Any(c => c.Reason is not null)
+                ? changes.Where(c => c.Reason is not null).DistinctBy(c => c.Reason!.Code).ToDictionary(c => c.Reason!.Code, c => c.Reason!.NextStep)
+                : null,
+        });
     }
 
     private static object Describe(DraftOutcome outcome, int personLength, int fileLength)

@@ -23,6 +23,10 @@ public sealed class Journal(string folder)
     public JournalEntry? Find(string accountTag, string requestId) =>
         Read().FirstOrDefault(e => e.AccountTag == accountTag && e.RequestId == requestId);
 
+    /// <summary>True only for the very message we saved. Editing a draft gives it a new reference.</summary>
+    public bool IsOwnDraft(Mail.MessageRef reference) =>
+        reference.ToString() is var text && Read().Any(e => e.Saved && e.AccountTag == reference.Tag && e.Ref == text);
+
     /// <summary>Adds the entry, unless another process has just added one for the same request.</summary>
     public bool TryAdd(JournalEntry entry)
     {

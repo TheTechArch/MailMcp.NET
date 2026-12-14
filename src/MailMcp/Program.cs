@@ -12,9 +12,10 @@ const string Help = """
       mailmcp account add            add a mailbox (asks for server and password)
       mailmcp account list           show saved accounts, without passwords
       mailmcp account test [name]    check connection and sign-in
-      mailmcp account allow <name> <read|download|draft|attach>
-                                     allow more: download saves attachments, draft writes drafts
-      mailmcp account deny <name> <read|download|draft|attach>
+      mailmcp account allow <name> <permission>
+                                     allow more: read, download (save attachments), draft,
+                                     attach (files to drafts), organize (flag and move), trash
+      mailmcp account deny <name> <permission>
                                      take a permission away
       mailmcp account remove <name>  remove an account and its saved password
       mailmcp setup claude-code      show the command that connects Claude Code
