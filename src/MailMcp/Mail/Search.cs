@@ -28,7 +28,7 @@ public sealed record SearchRequest
 }
 
 public sealed record FoundMessage(
-    MessageRef Ref, DateTimeOffset Received, bool Unread, bool Flagged, bool Answered, long Size, int AttachmentCount,
+    MessageRef Ref, DateTimeOffset Received, bool Unread, bool Flagged, bool Answered, long Size, int AttachmentCount, int EmbeddedImageCount,
     string From, string Subject, string? MessageId);
 
 /// <param name="MatchCount">Only on the first page.</param>
@@ -230,6 +230,7 @@ public sealed class Search(Gate gate, Connections connections)
             !flags.HasFlag(MessageFlags.Seen), flags.HasFlag(MessageFlags.Flagged), flags.HasFlag(MessageFlags.Answered),
             summary.Size ?? 0,
             Parts.Attachments(summary).Count(a => !a.Inline),
+            Parts.Attachments(summary).Count(a => a.Inline),
             summary.Headers?[HeaderId.From] ?? "",
             summary.Headers?[HeaderId.Subject] ?? "",
             summary.Headers?[HeaderId.MessageId]?.Trim());

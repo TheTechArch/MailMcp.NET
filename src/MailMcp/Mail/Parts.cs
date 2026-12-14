@@ -2,6 +2,9 @@ using MailKit;
 
 namespace MailMcp.Mail;
 
+/// <param name="Inline">
+/// An image meant to be shown in the text. Only images: some mail programs also give ordinary documents an embed ID.
+/// </param>
 public sealed record AttachmentInfo(string Part, string? Name, string Type, long Size, bool Inline);
 
 /// <summary>Picks the readable text and the attachments from the structure the server describes.</summary>
@@ -14,7 +17,7 @@ internal static class Parts
             .Where(p => p.IsAttachment || !string.IsNullOrEmpty(p.FileName) || p is not BodyPartText)
             .Select(p => new AttachmentInfo(
                 p.PartSpecifier, p.FileName, p.ContentType.MimeType, p.Octets,
-                Inline: !p.IsAttachment && !string.IsNullOrEmpty(p.ContentId)));
+                Inline: !p.IsAttachment && !string.IsNullOrEmpty(p.ContentId) && p.ContentType.IsMimeType("image", "*")));
 
     /// <summary>Plain text when it has content, otherwise HTML.</summary>
     public static BodyPartText? Text(IMessageSummary summary)

@@ -64,7 +64,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         [Description("Day after the last one, YYYY-MM-DD")] string? before = null,
         bool? unread = null,
         bool? flagged = null,
-        bool? hasAttachments = null,
+        [Description("Attached files. Images embedded in the text do not count; entries show them as embeddedImageCount")] bool? hasAttachments = null,
         [Description("Entries per page, 0 to 50")] int limit = 20,
         [Description("nextCursor from the previous page, with the same filters")] string? cursor = null,
         CancellationToken ct = default)
@@ -294,6 +294,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         answered = m.Answered,
         size = m.Size,
         attachmentCount = m.AttachmentCount,
+        embeddedImageCount = m.EmbeddedImageCount > 0 ? m.EmbeddedImageCount : (int?)null,
         duplicateOf,
         untrusted = new { from = Line(m.From, 200), subject = Line(m.Subject, 300) },
     };

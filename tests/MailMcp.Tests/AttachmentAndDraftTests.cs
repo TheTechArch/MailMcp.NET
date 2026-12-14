@@ -125,6 +125,31 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("ordinary attachment", "application/pdf", "attachment", "", 1, 0)]
+    [InlineData("document with an embed ID", "application/pdf", "inline", "Content-Id: <x>\r\n", 1, 0)]
+    [InlineData("photo without an embed ID", "image/jpeg", "inline", "", 1, 0)]
+    [InlineData("embedded image", "image/jpeg", "inline", "Content-Id: <x>\r\n", 0, 1)]
+    public async Task Search_counts_files_and_embedded_images_separately(string layout, string type, string disposition, string extra, int files, int images)
+    {
+        // As mail programs nest it: mixed, then related, then the text.
+        var part = Attachment("file.dat", [1, 2, 3], type, disposition, extra);
+        _mail.Folders["INBOX"].Messages.Add(new FakeMessage
+        {
+            Uid = 1,
+            Raw = "From: a@example.com\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: multipart/related; boundary=b\r\n\r\n"
+                + $"--b\r\nContent-Type: text/html\r\n\r\n<p>{layout}</p>\r\n{part}--b--\r\n--o--\r\n",
+        });
+        await using var session = await StartAsync();
+
+        var item = (await session.CallAsync("mail_search")).GetProperty("items")[0];
+        var filtered = await session.CallAsync("mail_search", new { hasAttachments = true });
+
+        Assert.Equal(files, item.GetProperty("attachmentCount").GetInt32());
+        Assert.Equal(images, item.TryGetProperty("embeddedImageCount", out var count) ? count.GetInt32() : 0);
+        Assert.Equal(files, filtered.GetProperty("items").GetArrayLength());
+    }
+
+    [Theory]
     [InlineData("run.exe")]
     [InlineData("run.EXE. ")]
     [InlineData("invoice.pdf.js")]
