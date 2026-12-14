@@ -154,12 +154,11 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
             Capability.Attach => allowed with { OutboxFolder = answered.OutboxFolder },
 
-            // Saying that there is no folder for drafts must not stop drafts that were allowed before.
-            Capability.Trash => allowed with { TrashFolder = answered.TrashFolder, DraftsFolder = answered.DraftsFolder ?? saved.DraftsFolder },
+            Capability.Trash => allowed with { TrashFolder = answered.TrashFolder, DraftsFolder = answered.DraftsFolder },
             Capability.Organize => allowed with
             {
-                SentFolder = answered.SentFolder, DraftsFolder = answered.DraftsFolder ?? saved.DraftsFolder, JunkFolder = answered.JunkFolder,
-                TrashFolder = answered.TrashFolder ?? saved.TrashFolder, ArchiveFolder = answered.ArchiveFolder,
+                SentFolder = answered.SentFolder, DraftsFolder = answered.DraftsFolder, JunkFolder = answered.JunkFolder,
+                TrashFolder = answered.TrashFolder, ArchiveFolder = answered.ArchiveFolder,
             },
             _ => allowed,
         };
@@ -322,21 +321,33 @@ internal sealed class AccountCommands(IVault vault)
         }
 
         Console.WriteLine();
+        var taken = new List<string>();
+        string? Find(string role, string what, string? earlier, bool required = false)
+        {
+            var path = AskSpecialFolder(folders, role, what, earlier, required, taken);
+            taken.AddRange(path is null ? [] : [path]);
+            return path;
+        }
+
+        // Drafts are saved in the folder chosen for them. Another permission must not change that.
+        var drafts = folders.Any(f => f.Path == account.DraftsFolder) ? account.DraftsFolder : null;
+        taken.AddRange(drafts is null ? [] : [drafts]);
         var changed = account with
         {
-            TrashFolder = AskSpecialFolder(folders, "trash", "Trash folder", account.TrashFolder, required: capability == Capability.Trash),
-            DraftsFolder = AskSpecialFolder(folders, "drafts", "Folder for drafts", account.DraftsFolder, required: false),
+            TrashFolder = Find("trash", "Trash folder", account.TrashFolder, required: capability == Capability.Trash),
+            DraftsFolder = drafts ?? Find("drafts", "Folder for drafts", null),
         };
         return capability == Capability.Trash ? changed : changed with
         {
-            SentFolder = AskSpecialFolder(folders, "sent", "Folder for sent mail", account.SentFolder, required: false),
-            JunkFolder = AskSpecialFolder(folders, "junk", "Folder for spam", account.JunkFolder, required: false),
-            ArchiveFolder = AskSpecialFolder(folders, "archive", "Folder for the archive", account.ArchiveFolder, required: false),
+            SentFolder = Find("sent", "Folder for sent mail", account.SentFolder),
+            JunkFolder = Find("junk", "Folder for spam", account.JunkFolder),
+            ArchiveFolder = Find("archive", "Folder for the archive", account.ArchiveFolder),
         };
     }
 
     /// <summary>Asks unless the server has said it, because these folders are protected and a wrong guess matters.</summary>
-    private static string? AskSpecialFolder(IReadOnlyList<FolderInfo> folders, string role, string what, string? earlier, bool required)
+    internal static string? AskSpecialFolder(
+        IReadOnlyList<FolderInfo> folders, string role, string what, string? earlier, bool required, IReadOnlyList<string> taken)
     {
         var usable = folders.Where(f => f.CanOpen && Printable(f.Path) == f.Path).ToList();
         if (usable.FirstOrDefault(f => f.Role == role && !f.Guessed) is { } named)
@@ -345,11 +356,16 @@ internal sealed class AccountCommands(IVault vault)
             return named.Path;
         }
 
+        usable.RemoveAll(f => UnsuitableFor(role, f, taken));
         var suggestion = usable.FirstOrDefault(f => f.Path == earlier)?.Path ?? usable.FirstOrDefault(f => f.Role == role)?.Path ?? (required ? null : "-");
         var answer = Ask(what + (required ? "" : ", or - if there is none"), suggestion,
-            v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "There is no such folder. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
+            v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "That folder does not exist or has another purpose. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
         return answer == "-" ? null : answer;
     }
+
+    /// <summary>The inbox, a folder chosen for something else, or one that the server says is for something else.</summary>
+    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken) =>
+        folder.Role == "inbox" || taken.Contains(folder.Path) || (folder.Role is not null && folder.Role != role && !folder.Guessed);
 
     private static Capability ParseCapability(string what) => what switch
     {

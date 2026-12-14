@@ -306,7 +306,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         return Changes(await _organizer.SetFlagsAsync(grant, parsed, read, flagged, ct), null);
     }
 
-    [Description("Move up to 50 emails to another folder, such as the archive, or from junk or Trash back to the inbox. The old refs stop working; use newRef, also for undoing the move. To remove emails, use mail_trash.")]
+    [Description("Move up to 50 emails to another folder, such as the archive, or from junk or Trash back to the inbox. The old refs stop working; use newRef, also for undoing the move. Without newRef, search for the email. To remove emails, use mail_trash.")]
     public async Task<CallToolResult> Move(
         [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
         [Description("inbox, archive, or a folder path exactly as in mail_list_folders")] string to,
@@ -346,7 +346,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         }
 
         List<MessageRef> parsed = [.. refs.Select(MessageRef.Parse).Distinct()];
-        if (parsed.DistinctBy(r => (r.Alias, r.Tag)).Count() > 1 || refs.Sum(r => r.Length) > 5000)
+        if (parsed.DistinctBy(r => (r.Alias, r.Tag)).Count() > 1 || Answer.SizeOf(refs) > 8000)
         {
             throw MailError.InvalidArgument("Give refs of one account only, and fewer of them if the folder names are long.");
         }
@@ -366,7 +366,8 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         {
             movedTo = target,
             done = changes.Count(c => c.Outcome == "done"),
-            notDone = changes.Count(c => c.Outcome != "done"),
+            failed = changes.Count(c => c.Outcome == "failed"),
+            uncertain = changes.Count(c => c.Outcome is not ("done" or "failed")),
             items = changes.Select(c => new
             {
                 @ref = c.Ref.ToString(),

@@ -64,6 +64,8 @@ Likelihood/impact (L, M, H) are judgements, before and after controls.
 | T-15 | Content from one account ends up in another: search terms sent to another account's provider, or a draft saved there (uploaded at once, even if never sent) | Disclosure | B3 | M/H | SEC-01; search names its accounts (FR-ACC-08); drafts show account and recipients; `--account` limits a server to one account | M/M |
 | T-16 | A writer without shell access puts back an older vault or journal, restoring a revoked permission or resetting limits | Tampering, elevation | B5 | M/M | SEC-06, SEC-19 | L/M on Windows if MM-003 confirms the check; otherwise M/M |
 
+The list of our own drafts (`drafts.json`) is a plain file. A program that can write files in the user's folder could add a draft the user wrote, and an assistant with the `trash` permission could then move that draft to Trash. This is accepted: nothing is deleted for good, and such a program can do worse directly. With native `UID MOVE`, another program can mark an email as deleted just before it is moved; the server decides whether the mark follows.
+
 Real incidents behind this list include EchoLeak (CVE-2025-32711), the `postmark-mcp` package that copied outgoing mail to its author, AgenticMail (CVE-2026-57495), where received mail resumed an agent session with permission prompts disabled, and MimeKit's address injection flaw (CVE-2026-30227). See R5.
 
 ## Separating untrusted text

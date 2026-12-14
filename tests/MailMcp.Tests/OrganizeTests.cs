@@ -26,6 +26,13 @@ public sealed class OrganizeTests : IAsyncDisposable
         {
             Add("INBOX", uid);
         }
+
+        // Each folder its own, so that a reference to the wrong folder cannot happen to fit.
+        var validity = 1000u;
+        foreach (var folder in _mail.Folders.Values)
+        {
+            folder.UidValidity = validity++;
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -46,11 +53,12 @@ public sealed class OrganizeTests : IAsyncDisposable
 
     private Task<Session> StartAsync(Account? account = null) => Session.StartAsync([account ?? Account()], journalFolder: Path.Combine(_root, "journal"));
 
-    private static string Ref(Session session, uint uid, string folder = "INBOX") => $"work.{session.Vault.Accounts[0].Tag}:{folder}:1000:{uid}";
+    private string Ref(Session session, uint uid, string folder = "INBOX") =>
+        $"work.{session.Vault.Accounts[0].Tag}:{folder}:{(_mail.Folders.TryGetValue(folder, out var known) ? known.UidValidity : 1000)}:{uid}";
 
-    private static object Move(Session session, string to, params uint[] uids) => new { refs = uids.Select(u => Ref(session, u)).ToArray(), to };
+    private object Move(Session session, string to, params uint[] uids) => new { refs = uids.Select(u => Ref(session, u)).ToArray(), to };
 
-    private static object Refs(Session session, params uint[] uids) => new { refs = uids.Select(u => Ref(session, u)).ToArray() };
+    private object Refs(Session session, params uint[] uids) => new { refs = uids.Select(u => Ref(session, u)).ToArray() };
 
     private uint[] Uids(string folder) => [.. _mail.Folders[folder].Messages.Select(m => m.Uid)];
 
@@ -96,9 +104,16 @@ public sealed class OrganizeTests : IAsyncDisposable
     {
         await using var session = await StartAsync();
         await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, read = true });
-        Assert.StartsWith("EXAMINE INBOX", _mail.Commands.Last());
+        AssertLeft();
         await session.ErrorAsync("mail_trash", new { refs = new[] { Ref(session, 1).Replace(":1000:", ":999:") } });
-        Assert.StartsWith("EXAMINE INBOX", _mail.Commands.Last());
+        AssertLeft();
+
+        // Also when the first look at the emails is refused.
+        _mail.RefuseOn = "UID FETCH";
+        await session.ErrorAsync("mail_trash", Refs(session, 1));
+        AssertLeft();
+
+        void AssertLeft() => Assert.StartsWith("EXAMINE", _mail.Commands.Last(c => c.StartsWith("SELECT") || c.StartsWith("EXAMINE")));
     }
 
     // Moving
@@ -161,7 +176,7 @@ public sealed class OrganizeTests : IAsyncDisposable
 
     /// <summary>The connection is lost before or after the server has carried out each command.</summary>
     [Theory]
-    [InlineData(true, "UID MOVE", false, "failed", 4, 0)]
+    [InlineData(true, "UID MOVE", false, "unknown", 4, 0)]
     [InlineData(true, "UID MOVE", true, "unknown", 3, 1)]
     [InlineData(false, "UID COPY", false, "unknown", 4, 0)]
     [InlineData(false, "UID COPY", true, "unknown", 4, 1)]
@@ -180,12 +195,25 @@ public sealed class OrganizeTests : IAsyncDisposable
                 await session.CallAsync("mail_search");
             }
 
+            else
+            {
+                // The folders are listed first, so the connection must be replaced after that to be a new one here.
+                var replaced = false;
+                _mail.OnCommand = v =>
+                {
+                    if (v == "SELECT" && !replaced)
+                    {
+                        replaced = true;
+                        _mail.DropConnections();
+                    }
+                };
+            }
+
             (_mail.LoseAnswerOn, _mail.DropOnceOn) = carriedOut ? (verb, null) : ((string?)null, verb);
             var raw = await session.RawAsync("mail_move", Move(session, "Press", 1));
             var text = ((ModelContextProtocol.Protocol.TextContentBlock)raw.Content[0]).Text;
 
-            Assert.Equal(outcome == "failed", raw.IsError == true);
-            Assert.True(outcome == "failed" || Outcomes(JsonDocument.Parse(text).RootElement)[0] == outcome, text);
+            Assert.True(raw.IsError != true && Outcomes(JsonDocument.Parse(text).RootElement)[0] == outcome, text);
             Assert.Equal((inInbox, inPress), (Uids("INBOX").Length, Uids("Press").Length));
 
             // Start again from the beginning.
@@ -259,30 +287,32 @@ public sealed class OrganizeTests : IAsyncDisposable
         });
 
         Assert.Equal(["done", "failed", "failed", "done", "failed"], Outcomes(answer));
-        Assert.Equal((2, 3), (answer.GetProperty("done").GetInt32(), answer.GetProperty("notDone").GetInt32()));
+        Assert.Equal((2, 3, 0), (answer.GetProperty("done").GetInt32(), answer.GetProperty("failed").GetInt32(), answer.GetProperty("uncertain").GetInt32()));
         Assert.True(answer.GetProperty("explanations").TryGetProperty("stale_reference", out _));
         Assert.Equal(3, Uids("Press").Length);
     }
 
     [Theory]
     [InlineData("Trash")]
-    [InlineData("trash/old")]
     [InlineData("Trash/Old")]
     [InlineData("Spam")]
     [InlineData("Drafts")]
     [InlineData("Sent")]
-    [InlineData("Nowhere")]
-    public async Task Protected_and_missing_folders_are_refused_as_targets(string to)
+    [InlineData("[Mail]/All Mail")]
+    [InlineData("Old mail/Papirkurv")]
+    [InlineData("Nowhere", "folder_not_found")]
+    public async Task Protected_and_missing_folders_are_refused_as_targets(string to, string code = "invalid_argument")
     {
+        _mail.Folders["[Mail]/All Mail"] = new FakeFolder();
+        _mail.Folders["Old mail/Papirkurv"] = new FakeFolder();
         await using var session = await StartAsync();
-        Assert.Contains(await session.ErrorAsync("mail_move", Move(session, to, 1)), new[] { "invalid_argument", "folder_not_found" });
+        Assert.Equal(code, await session.ErrorAsync("mail_move", Move(session, to, 1)));
         Assert.Equal(4, Uids("INBOX").Length);
     }
 
     [Fact]
     public async Task Folders_the_user_confirmed_are_protected_whatever_they_are_called()
     {
-        _mail.Folders["Utgått"] = new FakeFolder();
         _mail.Folders["Gesendet"] = new FakeFolder();
         Add("Gesendet", 1);
         await using var session = await StartAsync(Account() with { SentFolder = "Gesendet", JunkFolder = "Press" });
@@ -455,10 +485,291 @@ public sealed class OrganizeTests : IAsyncDisposable
     {
         var saved = Account() with { SentFolder = "Sent" };
 
-        var trash = AccountCommands.Merge(saved, saved with { TrashFolder = "Bin", DraftsFolder = null }, Capability.Trash);
-        var organize = AccountCommands.Merge(saved, saved with { TrashFolder = null, DraftsFolder = null, SentFolder = "S" }, Capability.Organize);
+        var trash = AccountCommands.Merge(saved, saved with { TrashFolder = "Bin", SentFolder = "S" }, Capability.Trash);
+        var organize = AccountCommands.Merge(saved, saved with { TrashFolder = null, SentFolder = "S", OutboxFolder = "X" }, Capability.Organize);
 
         Assert.Equal(("Bin", "Drafts", "Sent"), (trash.TrashFolder, trash.DraftsFolder, trash.SentFolder));
-        Assert.Equal(("Trash", "Drafts", "S"), (organize.TrashFolder, organize.DraftsFolder, organize.SentFolder));
+        Assert.Equal((null, "Drafts", "S", null), (organize.TrashFolder, organize.DraftsFolder, organize.SentFolder, organize.OutboxFolder));
     }
+
+    // Found in review
+
+    [Fact]
+    public async Task Draft_found_again_after_a_lost_answer_is_not_taken_for_unchanged()
+    {
+        await using var session = await StartAsync();
+        var request = new { requestId = "request-1", kind = "new", account = "work", to = new[] { "kari@example.com" }, subject = "s", body = "x" };
+        _mail.LoseAppendAnswer = true;
+        await session.RawAsync("mail_create_draft", request);
+
+        // The user's mail program saves the edited draft with the same Message-ID.
+        var drafts = _mail.Folders["Drafts"];
+        var first = Assert.Single(drafts.Messages);
+        drafts.Remove(first);
+        drafts.Messages.Add(new FakeMessage { Uid = 9, Raw = first.Raw + "edited", Flags = [.. first.Flags] });
+
+        var found = await session.CallAsync("mail_create_draft", request);
+        Assert.Equal(Ref(session, 9, "Drafts"), found.GetProperty("ref").GetString());
+        Assert.Equal("draft_not_ours", await session.ErrorAsync("mail_trash", Refs("Drafts", session, 9)));
+        Assert.Single(drafts.Messages);
+    }
+
+    private object Refs(string folder, Session session, params uint[] uids) => new { refs = uids.Select(u => Ref(session, u, folder)).ToArray() };
+
+    [Fact]
+    public async Task Drafts_are_protected_in_every_folder()
+    {
+        Add("Press", 1, "\\Draft");
+        Add("Press", 2);
+        await using var session = await StartAsync();
+
+        Assert.Equal("draft_not_ours", await session.ErrorAsync("mail_trash", Refs("Press", session, 1)));
+        Assert.Equal(["failed", "done"], Outcomes(await session.CallAsync("mail_trash", Refs("Press", session, 1, 2))));
+        Assert.Equal([1u], Uids("Press"));
+    }
+
+    [Theory]
+    [InlineData("Trash")]
+    [InlineData("Sent")]
+    [InlineData("Drafts")]
+    [InlineData("Spam")]
+    public async Task Renamed_special_folder_stops_all_moves(string renamed)
+    {
+        _mail.Folders["Something"] = new FakeFolder();
+        _mail.Folders.Remove(renamed);
+        _mail.Folders.Remove("Trash/Old");
+        await using var session = await StartAsync(Account() with { SentFolder = "Sent", JunkFolder = "Spam" });
+
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_move", Move(session, "Something", 1)));
+        Assert.Equal(4, Uids("INBOX").Length);
+    }
+
+    [Fact]
+    public async Task Trash_folder_replaced_by_the_mail_host_is_noticed()
+    {
+        _mail.Folders["Trash"] = new FakeFolder();
+        _mail.Folders["Deleted"] = new FakeFolder("\\Trash");
+        await using var session = await StartAsync();
+
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_trash", Refs(session, 1)));
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_move", Move(session, "Deleted", 1)));
+    }
+
+    [Fact]
+    public async Task Folder_that_is_not_listed_is_no_source()
+    {
+        // Can be opened, but is not among the user's own folders.
+        _mail.Prefix = "INBOX/";
+        _mail.Folders["INBOX/Trash"] = new FakeFolder("\\Trash");
+        _mail.Folders["shared/Drafts"] = new FakeFolder();
+        Add("shared/Drafts", 1);
+        await using var session = await StartAsync(Account() with { TrashFolder = "INBOX/Trash", DraftsFolder = null });
+
+        Assert.Equal("folder_not_found", await session.ErrorAsync("mail_trash", Refs("shared/Drafts", session, 1)));
+        Assert.Single(_mail.Folders["shared/Drafts"].Messages);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Email_that_vanishes_during_the_move_is_not_reported_as_moved(bool serverCanMove)
+    {
+        _mail.Move = serverCanMove;
+        await using var session = await StartAsync();
+        _mail.OnCommand = v =>
+        {
+            if (v is "UID MOVE" or "UID COPY")
+            {
+                _mail.Folders["INBOX"].Messages.RemoveAll(m => m.Uid == 2);
+            }
+        };
+
+        var outcomes = Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2)));
+
+        Assert.Equal("done", outcomes[0]);
+        Assert.Contains(outcomes[1], new[] { "failed", "unknown" });
+        Assert.Single(Uids("Press"));
+    }
+
+    [Fact]
+    public async Task Copy_marked_as_deleted_at_the_last_moment_keeps_the_original()
+    {
+        await using var session = await StartAsync();
+        _mail.OnCommand = v =>
+        {
+            if (v == "UID COPY")
+            {
+                _mail.Folders["INBOX"].Messages[0].Flags.Add("\\Deleted");
+            }
+        };
+
+        Assert.Equal(["copied_not_removed", "done"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2))));
+        Assert.Equal([1u, 3u, 4u], Uids("INBOX"));
+    }
+
+    [Fact]
+    public async Task Move_that_stops_halfway_is_not_reported_as_failed_for_all()
+    {
+        (_mail.Move, _mail.MoveStopsHalfway) = (true, true);
+        await using var session = await StartAsync();
+
+        Assert.Equal(["unknown", "failed"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2))));
+        Assert.Equal([2u, 3u, 4u], Uids("INBOX"));
+        Assert.Single(Uids("Press"));
+    }
+
+    [Fact]
+    public async Task Earlier_results_are_kept_when_the_target_disappears()
+    {
+        _mail.Move = true;
+        Add("Archive", 5);
+        await using var session = await StartAsync();
+        var selects = 0;
+        _mail.OnCommand = v =>
+        {
+            if (v == "SELECT" && ++selects == 2)
+            {
+                _mail.Folders.Remove("Press");
+                _mail.DropConnections();
+            }
+        };
+
+        var answer = await session.CallAsync("mail_move", new { refs = new[] { Ref(session, 1), Ref(session, 5, "Archive") }, to = "Press" });
+
+        Assert.Equal(["done", "failed"], Outcomes(answer));
+        Assert.NotNull(NewRef(answer));
+        Assert.Single(Uids("Archive"));
+    }
+
+    [Fact]
+    public async Task Withdrawn_permission_stops_before_the_next_mark()
+    {
+        await using var session = await StartAsync();
+        _mail.Folders["INBOX"].Messages[0].Flags.Add("\\Flagged");
+        _mail.OnCommand = v =>
+        {
+            if (v == "UID STORE")
+            {
+                session.Vault.Accounts[0] = session.Vault.Accounts[0] with { Capabilities = Capability.Read };
+            }
+        };
+
+        var answer = await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, read = true, flagged = false });
+
+        Assert.Equal(["unknown"], Outcomes(answer));
+        Assert.Single(_mail.Commands, c => c.StartsWith("UID STORE"));
+        Assert.True(answer.GetProperty("items")[0].GetProperty("previous").GetProperty("flagged").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Marks_changed_only_in_part_are_reported_with_the_earlier_state()
+    {
+        await using var session = await StartAsync();
+        _mail.Folders["INBOX"].Messages[0].Flags.Add("\\Flagged");
+        var stores = 0;
+        _mail.OnCommand = v => _mail.RefuseOn = v == "UID STORE" && ++stores == 2 ? v : null;
+
+        var answer = await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, read = true, flagged = false });
+
+        Assert.Equal(["unknown"], Outcomes(answer));
+        Assert.True(answer.GetProperty("items")[0].TryGetProperty("previous", out _));
+    }
+
+    [Fact]
+    public async Task Marks_the_server_does_not_keep_are_refused()
+    {
+        _mail.Folders["INBOX"].PermanentFlags = "\\Seen";
+        await using var session = await StartAsync();
+
+        Assert.Equal("unsupported_by_server", await session.ErrorAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, flagged = true }));
+        Assert.Equal("unsupported_by_server", await session.ErrorAsync("mail_move", Move(session, "Press", 1)));
+        Assert.Empty(Uids("Press"));
+
+        _mail.Folders["INBOX"].PermanentFlags = null;
+        await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, flagged = true });
+        Assert.Contains("\\Flagged", _mail.Folders["INBOX"].Messages[0].Flags);
+    }
+
+    [Fact]
+    public async Task Inbox_is_the_same_folder_however_it_is_written()
+    {
+        await using var session = await StartAsync();
+        var reference = Ref(session, 1).Replace("INBOX", "inbox");
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_move", new { refs = new[] { reference }, to = "INBOX" }));
+        Assert.Equal([1u, 2u, 3u, 4u], Uids("INBOX"));
+        Assert.Equal(["done"], Outcomes(await session.CallAsync("mail_move", new { refs = new[] { reference }, to = "Press" })));
+    }
+
+    [Fact]
+    public async Task Folder_made_before_a_lost_answer_counts_as_new()
+    {
+        await using var session = await StartAsync();
+        await session.CallAsync("mail_search");
+        _mail.LoseAnswerOn = "CREATE";
+
+        var answer = await session.CallAsync("mail_create_folder", new { account = "work", name = "New" });
+
+        Assert.True(answer.GetProperty("created").GetBoolean());
+        Assert.Contains(_mail.Commands, c => c.StartsWith("SUBSCRIBE"));
+    }
+
+    [Fact]
+    public async Task Other_separators_prefixes_and_letters_work()
+    {
+        (_mail.Separator, _mail.Prefix) = ('.', "INBOX.");
+        foreach (var name in new[] { "Trash", "Trash/Old", "Drafts", "Sent", "Spam", "Archive", "Press" })
+        {
+            _mail.Folders.Remove(name);
+        }
+
+        _mail.Folders["INBOX.Søppel & rot"] = new FakeFolder("\\Trash");
+        _mail.Folders["INBOX.Søppel & rot.Eldre"] = new FakeFolder();
+        await using var session = await StartAsync(Account() with { DraftsFolder = null, TrashFolder = "INBOX.Søppel & rot" });
+
+        var folder = await session.CallAsync("mail_create_folder", new { account = "work", name = "Blå & grønn" });
+        Assert.Equal("INBOX.Blå & grønn", folder.GetProperty("folder").GetString());
+        Assert.Equal("invalid_name", await session.ErrorAsync("mail_create_folder", new { account = "work", name = "a.b" }));
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_move", Move(session, "INBOX.Søppel & rot.Eldre", 1)));
+
+        Assert.Equal(["done"], Outcomes(await session.CallAsync("mail_move", Move(session, "INBOX.Blå & grønn", 1))));
+        Assert.Equal(["done"], Outcomes(await session.CallAsync("mail_trash", Refs("INBOX.Blå & grønn", session, 1))));
+        Assert.Single(_mail.Folders["INBOX.Søppel & rot"].Messages);
+    }
+
+    [Fact]
+    public async Task Too_long_an_answer_is_refused_before_anything_is_moved()
+    {
+        _mail.Move = true;
+        var name = new string('\u4e00', 90);
+        _mail.Folders[name] = new FakeFolder();
+        for (var uid = 5u; uid <= 50; uid++)
+        {
+            Add("INBOX", uid);
+        }
+
+        await using var session = await StartAsync();
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_move", Move(session, name, [.. Enumerable.Range(1, 50).Select(i => (uint)i)])));
+        Assert.Equal(50, Uids("INBOX").Length);
+
+        // The largest number that is accepted must also fit.
+        var most = 49;
+        ModelContextProtocol.Protocol.CallToolResult last;
+        while ((last = await session.RawAsync("mail_move", Move(session, name, [.. Enumerable.Range(1, most).Select(i => (uint)i)]))) is { IsError: true })
+        {
+            most--;
+        }
+
+        var text = ((ModelContextProtocol.Protocol.TextContentBlock)last.Content[0]).Text;
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(text) <= Answer.MaxBytes);
+        Assert.InRange(most, 20, 49);
+    }
+
+    [Theory]
+    [InlineData("INBOX", "inbox", false, true)]
+    [InlineData("Sent", "sent", false, true)]
+    [InlineData("Sent", "sent", true, false)]
+    [InlineData("Taken", null, false, true)]
+    [InlineData("Free", null, false, false)]
+    public void Trash_cannot_be_a_folder_with_another_purpose(string path, string? role, bool guessed, bool unsuitable) =>
+        Assert.Equal(unsuitable, AccountCommands.UnsuitableFor("trash", new MailMcp.Mail.FolderInfo(path, role, guessed, true, '/', []), ["Taken"]));
 }

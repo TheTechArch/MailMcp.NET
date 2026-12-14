@@ -3,8 +3,9 @@ using MailKit.Net.Imap;
 
 namespace MailMcp.Mail;
 
+/// <param name="MayBe">Every role that the server or the name suggests, for protecting the folder.</param>
 /// <param name="Guessed">The role comes from the folder's name, not from the server.</param>
-public sealed record FolderInfo(string Path, string? Role, bool Guessed, bool CanOpen, char Separator = '/');
+public sealed record FolderInfo(string Path, string? Role, bool Guessed, bool CanOpen, char Separator, IReadOnlyList<string> MayBe);
 
 /// <summary>Lists folders and finds out which one is Sent, Archive and so on.</summary>
 internal static class Folders
@@ -23,7 +24,7 @@ internal static class Folders
         ["Drafts"] = "drafts", ["Kladd"] = "drafts", ["Utkast"] = "drafts",
         ["Junk"] = "junk", ["Junk Email"] = "junk", ["Junk E-mail"] = "junk", ["Spam"] = "junk", ["Søppelpost"] = "junk",
         ["Trash"] = "trash", ["Deleted Items"] = "trash", ["Deleted Messages"] = "trash", ["Papirkurv"] = "trash",
-        ["Slettede elementer"] = "trash",
+        ["Slettede elementer"] = "trash", ["All Mail"] = "all",
     };
 
     public static bool IsRoleName(string name) => ByName.ContainsKey(name) || name.Equals("INBOX", StringComparison.OrdinalIgnoreCase);
@@ -51,7 +52,9 @@ internal static class Folders
             {
                 var guess = k.Role is null && ByName.TryGetValue(k.Folder.Name, out var role) && assigned.Add(role) ? role : null;
                 var canOpen = (k.Folder.Attributes & (FolderAttributes.NoSelect | FolderAttributes.NonExistent)) == 0;
-                return new FolderInfo(k.Folder.FullName, k.Role ?? guess, guess is not null, canOpen, k.Folder.DirectorySeparator);
+                var mayBe = ByAttribute.Where(a => k.Folder.Attributes.HasFlag(a.Attribute)).Select(a => a.Role)
+                    .Concat(ByName.TryGetValue(k.Folder.Name, out var named) ? [named] : []).Distinct().ToList();
+                return new FolderInfo(k.Folder.FullName, k.Role ?? guess, guess is not null, canOpen, k.Folder.DirectorySeparator, mayBe);
             }),
         ];
     }
@@ -79,6 +82,18 @@ internal static class Folders
     /// <summary>Opens with EXAMINE, so nothing done here can change the folder (FR-READ-10).</summary>
     public static Task<IMailFolder> OpenReadOnlyAsync(ImapClient client, string path, CancellationToken ct) =>
         OpenAsync(client, path, FolderAccess.ReadOnly, ct);
+
+    public static async Task<IMailFolder> FindAsync(ImapClient client, string path, CancellationToken ct)
+    {
+        try
+        {
+            return await client.GetFolderAsync(path, ct);
+        }
+        catch (FolderNotFoundException e)
+        {
+            throw new MailError("folder_not_found", "The folder no longer exists. List the folders again.", e);
+        }
+    }
 
     /// <summary>For <see cref="Organizer"/> only.</summary>
     public static async Task<IMailFolder> OpenForChangeAsync(ImapClient client, string path, CancellationToken ct)
