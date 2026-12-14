@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MailMcp/MailMcp.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MailMcp.Tests/MailMcp.Tests.csproj" />
+  </Folder>
+</Solution>

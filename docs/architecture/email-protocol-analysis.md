@@ -94,9 +94,9 @@ Messages are never joined by subject alone.
 
 ## Drafts
 
-**Creating.** Before APPEND, the journal stores the assistant's `requestId` with a hash of the request, `draftId`, our Message-ID, the Drafts folder and its UIDVALIDITY. The message is added with the `\Draft` flag. If the server returns no UID, or the outcome is unknown, the draft is looked up by Message-ID, accepting exactly one match. If the answer is lost, the assistant repeats the call with the same `requestId` and gets the recorded outcome instead of a second draft.
+**Creating.** Before APPEND, the journal stores the assistant's `requestId` with a hash of the request, `draftId`, our Message-ID, the Drafts folder and its UIDVALIDITY. The message is added with the `\Draft` flag. If the server returns no UID, or the outcome is unknown, the draft is looked up by Message-ID, accepting exactly one match. If the answer is lost, the assistant repeats the call with the same `requestId` and gets the recorded outcome instead of a second draft. If the draft cannot be found, it is not saved again, because the user may have moved or sent it.
 
-**Saving can send on unusual servers.** Courier can mail anything saved in a designated folder (capability `XCOURIEROUTBOX`), and server-side Sieve scripts run on IMAP events (RFC 6785) can forward a saved message. The Drafts folder must therefore be named by the server or confirmed by the user, never only guessed, and setup warns when `XCOURIEROUTBOX` is offered. We can state that we saved a message in a folder, not that no server rule acted on it.
+**Saving can send on unusual servers.** Courier can mail anything saved in a designated folder (capability `XCOURIEROUTBOX`), and server-side Sieve scripts run on IMAP events (RFC 6785) can forward a saved message. The Drafts folder must therefore be named by the server or confirmed by the user, never only guessed, and setup warns when `XCOURIEROUTBOX` is offered (not built in the pilot, where the user confirms the folder in every case). We can state that we saved a message in a folder, not that no server rule acted on it.
 
 **"Unchanged since"** means both:
 1. The same reference still exists and is not marked deleted. An edit in another mail program creates a new message with a new UID.

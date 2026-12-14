@@ -2,6 +2,14 @@
 
 Preliminary contracts. Token figures are **estimates** (about 4 characters per token) to be replaced by measurements in MM-011 and MM-024. Limits come from the [protocol analysis](mcp-protocol-analysis.md#clients).
 
+**Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search`, `mail_read`, `mail_save_attachments` and `mail_create_draft`. Not yet built in them:
+- Snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning.
+- `mail_save_attachments`: `detectedType` and progress reports. At most 30 files per call; `remaining` gives a `skip` value per message for the next call. Additional error: `incomplete`. Unknown file types are saved as `.bin`, and a per-account setting for refused types does not exist.
+- `mail_create_draft`: `forward`, attachments from the outbox folder, and `from`. Added: `quoteOriginal`, on by default. Recipients given for a reply are added to the original ones. A repeated call returns no recipients, because the journal holds none. Recipients are returned as separate `address` and `name`, and the address is never shortened. After `unknown_outcome`, a repeated call only looks for the draft and never saves it again. Additional errors: `draft_refused`, `journal_unusable`.
+- All networked tools: additional error `server_refused`.
+
+Calls for one account share one connection, and saving attachments uses a second one.
+
 ## Overview
 
 | Tool | Capability | Phase | Read-only | Destructive | Idempotent | Open world |

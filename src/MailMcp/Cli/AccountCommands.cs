@@ -1,0 +1,330 @@
+using MailMcp.Accounts;
+using MailMcp.Mail;
+using MailMcp.Policy;
+
+namespace MailMcp.Cli;
+
+/// <summary>Setting up accounts. Only a person at a terminal does this; nothing here is reachable through MCP (SEC-02).</summary>
+internal sealed class AccountCommands(IVault vault)
+{
+    public async Task<int> AddAsync(CancellationToken ct)
+    {
+        RequireTerminal();
+
+        Console.WriteLine("Add an email account. The password is stored encrypted by Windows, for your user only.");
+        Console.WriteLine("The account starts read-only. What the AI reads is sent to the company behind it.");
+        Console.WriteLine();
+
+        var existing = vault.Load().Accounts;
+        var alias = Ask("Short name, such as work", null, v => !Account.IsValidAlias(v) ? "Use 1 to 32 small letters (a-z), digits or hyphens."
+            : existing.Any(a => a.Alias == v) ? "That name is in use." : null);
+        var address = Ask("Email address", null, v => v.Count(c => c == '@') == 1 && !v.Any(char.IsWhiteSpace) ? null : "That is not an email address.");
+
+        while (true)
+        {
+            var host = Ask("IMAP server, as given by your mail host", "mail." + address.Split('@')[1],
+                v => Uri.CheckHostName(v) == UriHostNameType.Unknown ? "That is not a server name." : null);
+            var port = int.Parse(Ask("Port (993 is usual)", "993", v => int.TryParse(v, out var p) && p is > 0 and < 65536 ? null : "Use a number from 1 to 65535."));
+            var tls = port == 993 ? TlsMode.Implicit
+                : Ask("Encryption: tls or starttls", port == 143 ? "starttls" : "tls", v => v is "tls" or "starttls" ? null : "Type tls or starttls.") == "tls"
+                    ? TlsMode.Implicit : TlsMode.StartTls;
+            var user = Ask("User name", address, _ => null);
+            var password = AskPassword();
+
+            var account = new Account
+            {
+                Alias = alias, Tag = Account.NewTag(), Address = address, Host = host, Port = port, Tls = tls,
+                UserName = user, Password = password, Capabilities = Capability.Read,
+            };
+
+            Console.WriteLine();
+            if (await CheckAsync(account, ct))
+            {
+                vault.Update(accounts => accounts.Any(a => a.Alias == alias)
+                    ? throw new MailError("invalid_argument", "That name was taken meanwhile.")
+                    : [.. accounts, account]);
+                Console.WriteLine($"Saved as '{alias}', read-only. If your AI client is running, restart its connection to mailmcp.");
+                Console.WriteLine($"To allow more, see: mailmcp account allow {alias} download, and: mailmcp account allow {alias} draft");
+                return 0;
+            }
+
+            Console.WriteLine();
+            if (Ask("Nothing was saved. Try again with other settings? (y/n)", "y", v => v is "y" or "n" ? null : "Type y or n.") == "n")
+            {
+                return 1;
+            }
+        }
+    }
+
+    public int List()
+    {
+        var accounts = vault.Load().Accounts;
+        Console.WriteLine(accounts.Count == 0 ? "No accounts. Add one with: mailmcp account add" : $"{accounts.Count} account(s):");
+        foreach (var a in accounts)
+        {
+            Console.WriteLine($"  {a.Alias}: {a.Address} at {a.Host}:{a.Port}, may: {a.Capabilities.ToString().ToLowerInvariant()}");
+            if (a.Capabilities.HasFlag(Capability.Download))
+            {
+                Console.WriteLine($"    attachments are saved in {a.DownloadFolder}");
+            }
+
+            if (a.Capabilities.HasFlag(Capability.Draft))
+            {
+                Console.WriteLine($"    drafts are saved in the mail folder {a.DraftsFolder}");
+            }
+        }
+
+        return 0;
+    }
+
+    public async Task<int> TestAsync(string? alias, CancellationToken ct)
+    {
+        var accounts = vault.Load().Accounts.Where(a => alias is null || a.Alias == alias).ToList();
+        if (accounts.Count == 0)
+        {
+            throw MailError.InvalidArgument("No such account. See: mailmcp account list");
+        }
+
+        var allGood = true;
+        foreach (var account in accounts)
+        {
+            Console.WriteLine(account.Alias);
+            allGood &= await CheckAsync(account, ct);
+        }
+
+        return allGood ? 0 : 1;
+    }
+
+    public async Task<int> AllowAsync(string alias, string what, CancellationToken ct)
+    {
+        var capability = ParseCapability(what);
+
+        // Otherwise an assistant that can run commands could give itself permissions.
+        RequireTerminal();
+        var account = vault.Load().Accounts.FirstOrDefault(a => a.Alias == alias) ?? throw NoSuchAccount();
+        var changed = capability switch
+        {
+            Capability.Download => AskDownloadFolder(account),
+            Capability.Draft => await AskDraftsAsync(account, ct),
+            _ => account,
+        };
+        if (changed is null)
+        {
+            return 1;
+        }
+
+        vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
+            ? [.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)]
+            : throw NoSuchAccount());
+        Console.WriteLine();
+        Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
+        Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
+        return 0;
+    }
+
+    /// <summary>Takes only what was asked about, because another command may have changed the rest meanwhile.</summary>
+    internal static Account Merge(Account saved, Account answered, Capability capability)
+    {
+        var allowed = saved with { Capabilities = saved.Capabilities | capability };
+        return capability switch
+        {
+            Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
+            Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
+            _ => allowed,
+        };
+    }
+
+    public int Deny(string alias, string what)
+    {
+        var capability = ParseCapability(what);
+        vault.Update(accounts => accounts.Any(a => a.Alias == alias)
+            ? [.. accounts.Select(a => a.Alias == alias ? a with { Capabilities = a.Capabilities & ~capability } : a)]
+            : throw NoSuchAccount());
+        Console.WriteLine($"'{alias}' no longer allows {what}. This also applies to sessions that are already running.");
+        return 0;
+    }
+
+    private static Account AskDownloadFolder(Account account)
+    {
+        Console.WriteLine("The AI may then save attachments on this computer, in one folder that you choose.");
+        Console.WriteLine("Files come from whoever wrote to you. Programs and scripts are refused, but open files with the usual care.");
+        Console.WriteLine();
+        var suggestion = account.DownloadFolder
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "mailmcp", account.Alias);
+        Console.WriteLine("Press Enter to use the suggested folder, or type another one.");
+        var folder = Ask("Folder for attachments", suggestion, v =>
+            v != suggestion && PathProblem(v) is null && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : FolderProblem(v));
+        return account with { DownloadFolder = Path.GetFullPath(folder) };
+    }
+
+    /// <summary>Without this, a command pasted by mistake became the name of a new folder.</summary>
+    private static bool Confirmed(string folder) =>
+        Ask($"  This folder does not exist: {folder}{Environment.NewLine}  Create it? (y/n)", null, v => v is "y" or "n" ? null : "Type y or n.") == "y";
+
+    internal static string? PathProblem(string folder)
+    {
+        if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return @"Give a full path on this computer, such as C:\Users\you\Downloads\mailmcp.";
+        }
+
+        var full = Path.GetFullPath(folder).TrimEnd('\\') + "\\";
+        if (full.StartsWith(UserFolder.Path + "\\", StringComparison.OrdinalIgnoreCase))
+        {
+            return "That folder holds your saved accounts. Choose another one.";
+        }
+
+        return full.Contains(".exe ", StringComparison.OrdinalIgnoreCase) ? "That looks like a command, not a folder." : null;
+    }
+
+    internal static string? FolderProblem(string folder)
+    {
+        if (PathProblem(folder) is { } problem)
+        {
+            return problem;
+        }
+
+        try
+        {
+            // Also shows whether the drive can mark files as coming from the internet.
+            DownloadFile.Create(Path.GetFullPath(folder)).DisposeAsync().AsTask().GetAwaiter().GetResult();
+            return null;
+        }
+        catch (MailError e)
+        {
+            return e.NextStep;
+        }
+    }
+
+    private static async Task<Account?> AskDraftsAsync(Account account, CancellationToken ct)
+    {
+        Console.WriteLine("The AI may then save drafts in your mailbox. It cannot send them, or change or delete existing ones.");
+        Console.WriteLine("Check recipients and text before you send a draft: an email the AI read may have misled it.");
+        Console.WriteLine();
+        var folders = await FoldersAsync(account, ct);
+        if (folders is null)
+        {
+            return null;
+        }
+
+        var usable = folders.Where(f => f.CanOpen && Printable(f.Path) == f.Path).Select(f => f.Path).ToList();
+        var suggestion = folders.FirstOrDefault(f => f.Role == "drafts" && usable.Contains(f.Path))?.Path;
+        Console.WriteLine();
+        if (suggestion is null)
+        {
+            Console.WriteLine("The server does not say which folder holds drafts. Folders: " + string.Join(", ", usable));
+        }
+
+        var folder = Ask("Mail folder where your drafts are", suggestion, v => usable.Contains(v) ? null : "There is no such folder. Choose one of: " + string.Join(", ", usable));
+        var name = Ask("Your name, as recipients should see it", account.DisplayName, v => v.Length <= 100 && !v.Any(char.IsControl) ? null : "Use at most 100 ordinary characters.");
+        return account with { DraftsFolder = folder, DisplayName = name };
+    }
+
+    private static Capability ParseCapability(string what) => what switch
+    {
+        "read" => Capability.Read,
+        "download" => Capability.Download,
+        "draft" => Capability.Draft,
+        _ => throw MailError.InvalidArgument("The permission must be read, download or draft."),
+    };
+
+    private static void RequireTerminal()
+    {
+        if (Console.IsInputRedirected)
+        {
+            throw new MailError("terminal_needed", "Run this yourself in a terminal window. An assistant cannot do it for you.");
+        }
+    }
+
+    private static MailError NoSuchAccount() => MailError.InvalidArgument("No such account. See: mailmcp account list");
+
+    public int Remove(string? alias)
+    {
+        var found = false;
+        vault.Update(accounts =>
+        {
+            found = accounts.Any(a => a.Alias == alias);
+            return found ? [.. accounts.Where(a => a.Alias != alias)] : throw NoSuchAccount();
+        });
+        Console.WriteLine($"Removed '{alias}' and its saved password from this computer. Nothing changed in the mailbox.");
+        return 0;
+    }
+
+    private static async Task<bool> CheckAsync(Account account, CancellationToken ct) => await FoldersAsync(account, ct) is not null;
+
+    /// <summary>Folder names come from the server and could otherwise control the terminal.</summary>
+    private static string Printable(string text) => Content.TextExtractor.RemoveInvisible(text.ReplaceLineEndings(" "), out _);
+
+    /// <summary>Connects and shows the result. Null when it failed.</summary>
+    private static async Task<IReadOnlyList<FolderInfo>?> FoldersAsync(Account account, CancellationToken ct)
+    {
+        Console.WriteLine($"  Connecting to {account.Host}:{account.Port} ...");
+        await using var connections = new Connections();
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limited.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var folders = await connections.RunAsync(Gate.ForConnectionTest(account), Folders.ListAsync, limited.Token);
+            Console.WriteLine($"  OK: encrypted connection, signed in, {folders.Count} folders found.");
+            foreach (var f in folders.Where(f => f.Role is not null))
+            {
+                Console.WriteLine($"    {f.Role}: {Printable(f.Path)}{(f.Guessed ? " (guessed from the name)" : "")}");
+            }
+
+            return folders;
+        }
+        catch (MailError e)
+        {
+            Console.WriteLine($"  Failed ({e.Code}): {e.NextStep}");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Console.WriteLine("  Failed (timeout): the server did not answer. Check the server name and port.");
+        }
+
+        return null;
+    }
+
+    private static string Ask(string question, string? suggestion, Func<string, string?> problem)
+    {
+        while (true)
+        {
+            Console.Write(suggestion is null ? $"{question}: " : $"{question} [{suggestion}]: ");
+            var answer = (Console.ReadLine() ?? throw new OperationCanceledException()).Trim();
+            answer = answer.Length == 0 && suggestion is not null ? suggestion : answer;
+            var complaint = answer.Length == 0 ? "Please type something." : problem(answer);
+            if (complaint is null)
+            {
+                return answer;
+            }
+
+            Console.WriteLine("  " + complaint);
+        }
+    }
+
+    private static string AskPassword()
+    {
+        while (true)
+        {
+            Console.Write("Password (not shown while you type): ");
+            var typed = new System.Text.StringBuilder();
+            while (Console.ReadKey(intercept: true) is var key && key.Key != ConsoleKey.Enter)
+            {
+                if (key.Key == ConsoleKey.Backspace)
+                {
+                    typed.Length = Math.Max(0, typed.Length - 1);
+                }
+                else if (!char.IsControl(key.KeyChar))
+                {
+                    typed.Append(key.KeyChar);
+                }
+            }
+
+            Console.WriteLine();
+            if (typed.Length > 0)
+            {
+                return typed.ToString();
+            }
+        }
+    }
+}

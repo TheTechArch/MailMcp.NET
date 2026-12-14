@@ -17,4 +17,8 @@ Storage rules: one lock across processes around every read-change-write; every s
 - Without the generation check, anyone able to write files could put back an older vault and with it a revoked permission. On macOS and Linux this remains possible until MM-003 shows a way to prevent it.
 - Reading the MSAL source showed no cross-process lock, direct overwriting on Windows, and write failures that are only logged. Hence the storage rules above.
 
+**Changed while building the pilot (2026-12-14).**
+- The previous version is deleted as soon as the new one has been read back. A lasting backup would keep passwords and permissions that were just removed.
+- The file is `.mailmcp\vault.bin` in the user's profile folder, not in AppData, because packaged desktop programs see a private copy of AppData.
+
 **Reconsider when** MM-003 shows that a platform store cannot hold the record reliably.

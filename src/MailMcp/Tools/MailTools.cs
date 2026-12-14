@@ -1,0 +1,405 @@
+using System.ComponentModel;
+using System.Globalization;
+using MailMcp.Accounts;
+using MailMcp.Content;
+using MailMcp.Mail;
+using MailMcp.Policy;
+using ModelContextProtocol.Protocol;
+
+namespace MailMcp.Tools;
+
+/// <summary>
+/// The MCP tools. Contracts: docs/architecture/mcp-tool-catalog.md. Everything a sender wrote goes under
+/// <c>untrusted</c> (SEC-08).
+/// </summary>
+internal sealed class MailTools(Gate gate, Connections connections, Journal journal)
+{
+    private const int MaxRefs = 10;
+    private const int MaxAttachmentsListed = 30;
+
+    private readonly Search _search = new(gate, connections);
+    private readonly Reader _reader = new(gate, connections);
+    private readonly Attachments _attachments = new(gate, connections);
+
+    [Description("List the configured email accounts and what you may do with each. Call this first if you do not know the account name.")]
+    public CallToolResult ListAccounts() => Answer.Json(new
+    {
+        items = gate.Accounts().Select(a => new
+        {
+            account = a.Alias,
+            address = a.Address,
+            capabilities = Names(a, allowed: true),
+            notAllowed = Names(a, allowed: false),
+        }),
+        howToAllow = "The user can allow more in a terminal with: mailmcp account allow <account> <capability>",
+    });
+
+    private static IEnumerable<string> Names(Account account, bool allowed) =>
+        Enum.GetValues<Capability>().Where(c => c != Capability.None && account.Capabilities.HasFlag(c) == allowed).Select(c => c.ToString().ToLowerInvariant());
+
+    [Description("List folders of one account with their role, such as inbox, sent, archive or junk.")]
+    public async Task<CallToolResult> ListFolders(
+        [Description("Account name")] string account,
+        [Description("Only folders whose path contains this")] string? contains = null,
+        CancellationToken ct = default)
+    {
+        var folders = await connections.RunAsync(gate.Demand(account, Capability.Read), Folders.ListAsync, ct);
+        var budget = new Budget();
+        var wanted = folders.Where(f => contains is null || f.Path.Contains(contains, StringComparison.OrdinalIgnoreCase)).ToList();
+        var items = wanted.Select(f => new { folder = f.Path, role = f.Role, roleIsGuess = f.Guessed ? true : (bool?)null })
+            .TakeWhile(budget.Fits).ToList();
+        return Answer.Json(new { items, notShown = wanted.Count > items.Count ? wanted.Count - items.Count : (int?)null });
+    }
+
+    [Description("Find emails by sender, subject, text, date, Message-ID, or unread or flagged state, in one or more folders and accounts. Returns short entries, roughly newest first. Name only the accounts the user means: search words are sent to each one's mail provider. Use limit 0 to only count. Text matching is done by the mail server and can differ between providers.")]
+    public async Task<CallToolResult> SearchMail(
+        [Description("Account names. Required when several are set up")] string[]? accounts = null,
+        [Description("Folder paths, or roles: inbox, sent, archive, drafts, junk, trash, all. Default inbox, at most 10")] string[]? folders = null,
+        [Description("Part of the sender's name or address")] string? from = null,
+        [Description("Part of a recipient's name or address")] string? to = null,
+        [Description("Part of the subject")] string? subject = null,
+        [Description("Words anywhere in the message. Covers the last 90 days unless since is given")] string? text = null,
+        [Description("Exact Message-ID. Searches inbox, sent, archive and all mail unless folders is given")] string? messageId = null,
+        [Description("First day, YYYY-MM-DD, in the user's time zone")] string? since = null,
+        [Description("Day after the last one, YYYY-MM-DD")] string? before = null,
+        bool? unread = null,
+        bool? flagged = null,
+        [Description("Attached files. Images embedded in the text do not count; entries show them as embeddedImageCount")] bool? hasAttachments = null,
+        [Description("Entries per page, 0 to 50")] int limit = 20,
+        [Description("nextCursor from the previous page, with the same filters")] string? cursor = null,
+        CancellationToken ct = default)
+    {
+        if (limit is < 0 or > 50)
+        {
+            throw MailError.InvalidArgument("limit must be between 0 and 50.");
+        }
+
+        var request = new SearchRequest
+        {
+            Accounts = gate.Choose(accounts),
+            Folders = folders,
+            From = Term(from, nameof(from)),
+            To = Term(to, nameof(to)),
+            Subject = Term(subject, nameof(subject)),
+            Text = Term(text, nameof(text)),
+            MessageId = Term(messageId, nameof(messageId)),
+            Since = Day(since, nameof(since)),
+            Before = Day(before, nameof(before)),
+            Unread = unread,
+            Flagged = flagged,
+            HasAttachments = hasAttachments,
+            Limit = limit,
+        };
+
+        var budget = new Budget();
+        var page = await _search.RunAsync(request, cursor, m => budget.Fits(Entry(m, null)), ct);
+
+        var seen = new Dictionary<string, string>();
+        var items = page.Messages.Select(m =>
+        {
+            var duplicateOf = m.MessageId is { Length: > 0 } id && !seen.TryAdd(id, m.Ref.ToString()) ? seen[id] : null;
+            return Entry(m, duplicateOf);
+        }).ToList();
+
+        return Answer.Json(new
+        {
+            items,
+            nextCursor = page.NextCursor,
+            searched = page.Folders.Select(f => new { account = f.Account, folder = f.Folder, matchCount = f.MatchCount, isEstimate = f is { MatchCount: not null, IsEstimate: true } ? true : (bool?)null }),
+            searchedSince = page.AssumedSince?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            errors = page.Failures.Count == 0 ? null : page.Failures.Select(f => new { account = f.Account, folder = f.Folder, code = f.Code, nextStep = f.NextStep }),
+        });
+    }
+
+    [Description("Read the text of up to 10 emails by ref; usually about 4 long ones fit in one answer. Does not mark them as read. Long texts are cut; continue with offset.")]
+    public async Task<CallToolResult> Read(
+        [Description("1 to 10 refs, copied exactly from a search")] string[] refs,
+        [Description("Characters of text per email, 200 to 10000")] int maxChars = 4000,
+        [Description("Continue a long text here, from nextOffset. One ref only")] int offset = 0,
+        [Description("Keep quoted earlier messages")] bool includeQuoted = false,
+        [Description("Include Message-ID, In-Reply-To, References, List-Unsubscribe and Reply-To")] bool headers = false,
+        CancellationToken ct = default)
+    {
+        if (refs is not { Length: >= 1 and <= MaxRefs })
+        {
+            throw MailError.InvalidArgument($"Give 1 to {MaxRefs} refs.");
+        }
+
+        if (maxChars is < 200 or > 10000 || offset < 0 || (offset > 0 && refs.Length > 1))
+        {
+            throw MailError.InvalidArgument("maxChars must be 200 to 10000, and offset needs exactly one ref.");
+        }
+
+        var budget = new Budget();
+        var items = new List<object>();
+        var errors = new List<object>();
+        var notReturned = new List<string>();
+        MailError? onlyError = null;
+        var demanded = _reader.Demand(refs.Distinct().Select(MessageRef.Parse));
+        foreach (var (reference, grant) in demanded)
+        {
+            if (notReturned.Count > 0)
+            {
+                notReturned.Add(reference.ToString());
+                continue;
+            }
+
+            try
+            {
+                var message = await _reader.ReadAsync(reference, grant, includeQuoted, ct);
+                var item = Sizes(maxChars).Select(size => Full(message, offset, size.Length, headers, size.Shrink))
+                    .Take(items.Count == 0 ? int.MaxValue : 1).FirstOrDefault(budget.Fits);
+                if (item is null)
+                {
+                    notReturned.Add(reference.ToString());
+                }
+                else
+                {
+                    items.Add(item);
+                }
+            }
+            catch (MailError e)
+            {
+                onlyError = e;
+                errors.Add(new { @ref = reference.ToString(), code = e.Code, nextStep = e.NextStep });
+            }
+        }
+
+        if (items.Count == 0 && notReturned.Count == 0 && onlyError is not null)
+        {
+            throw onlyError;
+        }
+
+        return Answer.Json(new
+        {
+            items,
+            notReturned = notReturned.Count == 0 ? null : notReturned,
+            errors = errors.Count == 0 ? null : errors,
+        });
+    }
+
+    [Description("Save attachments from up to 10 emails to the user's download folder and return the file paths. Files come from outsiders: do not run them. Embedded images are left out unless asked for.")]
+    public async Task<CallToolResult> SaveAttachments(
+        [Description("1 to 10 refs, copied exactly from a search")] string[] refs,
+        [Description("Only these part numbers, from mail_read. One ref only")] string[]? parts = null,
+        [Description("Also save embedded images, such as logos")] bool includeInline = false,
+        [Description("To continue: the skip value from remaining, with the same other arguments. One ref only")] int skip = 0,
+        CancellationToken ct = default)
+    {
+        if (refs is not { Length: >= 1 and <= MaxRefs } || parts is { Length: 0 or > Attachments.MaxFiles } || ((parts is not null || skip != 0) && refs.Length > 1) || skip < 0)
+        {
+            throw MailError.InvalidArgument($"Give 1 to {MaxRefs} refs, and parts or skip only together with exactly one ref.");
+        }
+
+        var outcome = await _attachments.SaveAsync([.. refs.Distinct().Select(MessageRef.Parse)], parts, includeInline, skip, ct);
+        if (outcome is { Saved.Count: 0, Remaining.Count: 0, Failures: [var only] })
+        {
+            throw new MailError(only.Code, only.NextStep);
+        }
+
+        // The paths matter most, so the sender's names give way if the answer becomes too long.
+        var full = Describe(outcome, 80);
+        return Answer.SizeOf(full) <= Answer.MaxBytes ? Answer.Json(full) : Answer.Json(Describe(outcome, 10));
+    }
+
+    private static object Describe(SaveOutcome outcome, int nameLength) => new
+    {
+        items = outcome.Saved.Select(s => new
+        {
+            @ref = s.Ref.ToString(),
+            part = s.Attachment.Part,
+            path = s.File.Path,
+            size = s.File.Size,
+            sha256 = s.File.Sha256,
+            alreadySaved = s.File.Existing ? true : (bool?)null,
+            untrusted = new { name = Line(s.Attachment.Name ?? "", nameLength), type = Line(s.Attachment.Type, nameLength) },
+        }),
+        embeddedImagesLeftOut = outcome.SkippedInline > 0 ? outcome.SkippedInline : (int?)null,
+        remaining = outcome.Remaining.Count == 0 ? null : outcome.Remaining.Select(r => new { @ref = r.Ref.ToString(), skip = r.Skip }),
+        errors = outcome.Failures.Count == 0 ? null : outcome.Failures.Take(MaxRefs)
+            .Select(f => new { @ref = f.Ref.ToString(), part = f.Part, code = f.Code, nextStep = f.NextStep }),
+        moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
+    };
+
+    [Description("Save a draft in the user's Drafts folder: a new email, a reply, or a reply to all. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients the draft has.")]
+    public async Task<CallToolResult> CreateDraft(
+        [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
+        [Description("new, reply or reply_all")] string kind,
+        [Description("Plain text. A signature is not added")] string body,
+        [Description("Account name. For new only")] string? account = null,
+        [Description("The email to answer, copied exactly from a search. For reply and reply_all")] string? @ref = null,
+        [Description("Recipients. In a reply, these are added to the ones it already has")] string[]? to = null,
+        [Description("Copy recipients")] string[]? cc = null,
+        [Description("Required for new. A reply keeps the original subject if you leave this out")] string? subject = null,
+        [Description("Put the original text below a reply, as mail programs do")] bool quoteOriginal = true,
+        CancellationToken ct = default)
+    {
+        DraftKind? parsed = kind switch { "new" => DraftKind.New, "reply" => DraftKind.Reply, "reply_all" => DraftKind.ReplyAll, _ => null };
+        if (parsed is not { } draftKind)
+        {
+            throw MailError.InvalidArgument("kind must be new, reply or reply_all.");
+        }
+
+        if (requestId is not { Length: >= 8 and <= 64 } || !requestId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            throw MailError.InvalidArgument("requestId must be 8 to 64 letters, digits, - or _.");
+        }
+
+        if (draftKind == DraftKind.New ? account is null || @ref is not null || subject is null : @ref is null || account is not null)
+        {
+            throw MailError.InvalidArgument("new needs account and subject. reply and reply_all need ref, and no account.");
+        }
+
+        if (string.IsNullOrWhiteSpace(body) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
+        {
+            throw MailError.InvalidArgument("body must be plain text of at most 100000 characters.");
+        }
+
+        var drafts = new Drafts(gate, connections, _reader, journal);
+        var outcome = await drafts.CreateAsync(new DraftRequest
+        {
+            RequestId = requestId, Kind = draftKind, Account = account, Ref = @ref is null ? null : MessageRef.Parse(@ref),
+            To = to ?? [], Cc = cc ?? [], Subject = Term(subject, nameof(subject)), Body = body, QuoteOriginal = quoteOriginal,
+        }, ct);
+
+        var message = outcome.Message;
+        return Answer.Json(new
+        {
+            draftId = outcome.Entry.DraftId,
+            @ref = outcome.Entry.Ref,
+            account = outcome.Account,
+            savedTo = outcome.Entry.Folder,
+            repeated = message is null,
+            warnings = outcome.Warnings,
+            untrusted = message is null ? null : new
+            {
+                to = People(message.To),
+                cc = People(message.Cc),
+                subject = Line(message.Subject ?? "", 300),
+            },
+        });
+    }
+
+    /// <summary>The address is never shortened, because the user relies on it. A long name must not push it out.</summary>
+    private static IEnumerable<object> People(MimeKit.InternetAddressList list) =>
+        list.Mailboxes.Select(a => new { address = a.Address, name = string.IsNullOrEmpty(a.Name) ? null : Line(a.Name, 40) });
+
+    private static object Entry(FoundMessage m, string? duplicateOf) => new
+    {
+        @ref = m.Ref.ToString(),
+        received = m.Received.ToLocalTime().ToString("yyyy-MM-ddTHH:mmzzz", CultureInfo.InvariantCulture),
+        unread = m.Unread,
+        flagged = m.Flagged,
+        answered = m.Answered,
+        size = m.Size,
+        attachmentCount = m.AttachmentCount,
+        embeddedImageCount = m.EmbeddedImageCount > 0 ? m.EmbeddedImageCount : (int?)null,
+        duplicateOf,
+        untrusted = new { from = Line(m.From, 200), subject = Line(m.Subject, 300) },
+    };
+
+    /// <summary>
+    /// What to try until a message fits. The text becomes shorter first, then everything the sender can make long, so
+    /// that some text can always be read.
+    /// </summary>
+    private static IEnumerable<(int Length, int Shrink)> Sizes(int maxChars)
+    {
+        foreach (var shrink in new[] { 1, 3, 10 })
+        {
+            for (var length = maxChars; length >= Math.Min(maxChars, 1000); length = length * 3 / 4)
+            {
+                yield return (length, shrink);
+            }
+        }
+
+        yield return (200, 20);
+    }
+
+    private static object Full(MessageText m, int offset, int length, bool headers, int shrink)
+    {
+        string Line(string value, int max) => MailTools.Line(value, Math.Max(max / shrink, 20));
+        var listed = MaxAttachmentsListed / shrink;
+        var text = m.Text.Text;
+        var start = Boundary(text, Math.Min(offset, text.Length));
+        var end = Boundary(text, (int)Math.Min((long)start + length, text.Length));
+        return new
+        {
+            @ref = m.Ref.ToString(),
+            received = m.Received.ToLocalTime().ToString("yyyy-MM-ddTHH:mmzzz", CultureInfo.InvariantCulture),
+            textLength = m.Text.Cut ? (int?)null : text.Length,
+            nextOffset = end < text.Length ? end : (int?)null,
+            processingLimitReached = m.Text.Cut ? true : (bool?)null,
+            quotedTextRemoved = m.Text.QuotedRemoved,
+            notices = Notices(m),
+            attachments = m.Attachments.Take(listed).Select(a => new
+            {
+                part = a.Part,
+                approximateSize = a.Size,
+                inline = a.Inline,
+                untrusted = new { name = Line(a.Name ?? "", 150), type = Line(a.Type, 100) },
+            }),
+            attachmentTotal = m.Attachments.Count > listed ? m.Attachments.Count : (int?)null,
+            untrusted = new
+            {
+                from = Line(m.From, 200),
+                to = Line(m.To, 500),
+                cc = m.Cc.Length == 0 ? null : Line(m.Cc, 500),
+                replyTo = m.ReplyTo is null ? null : Line(m.ReplyTo, 200),
+                subject = Line(m.Subject, 300),
+                headers = headers ? m.Headers.ToDictionary(h => h.Key, h => Line(h.Value, 1000)) : null,
+                body = text[start..end],
+            },
+        };
+    }
+
+    private static List<string> Notices(MessageText m)
+    {
+        var notices = new List<string>();
+        if (m.ReplyTo is not null)
+        {
+            notices.Add("Replies go to another address than the sender's.");
+        }
+
+        if (m.TooManyParts)
+        {
+            notices.Add($"The email has more than {Parts.Max} parts. Only the first ones are shown.");
+        }
+
+        if (m.Text.HiddenRemoved > 0)
+        {
+            notices.Add($"Hidden text was removed in {m.Text.HiddenRemoved} places.");
+        }
+
+        if (m.Text.InvisibleRemoved > 0)
+        {
+            notices.Add($"{m.Text.InvisibleRemoved} invisible characters were removed.");
+        }
+
+        if (m.Text.UnknownCharset)
+        {
+            notices.Add("The character set is unknown, so some letters may be wrong.");
+        }
+
+        return notices;
+    }
+
+    /// <summary>Never splits a character that takes two positions.</summary>
+    private static int Boundary(string text, int position) =>
+        position > 0 && position < text.Length && char.IsLowSurrogate(text[position]) ? position - 1 : position;
+
+    private static string Line(string value, int max)
+    {
+        var clean = TextExtractor.RemoveInvisible(value.ReplaceLineEndings(" ").Replace('\t', ' '), out _);
+        return clean.Length <= max ? clean : clean[..Boundary(clean, max)] + "…";
+    }
+
+    private static string? Term(string? value, string name) =>
+        string.IsNullOrWhiteSpace(value) ? null
+        : value.Length <= 500 && !value.Any(char.IsControl) ? value
+        : throw MailError.InvalidArgument($"{name} must be one line of at most 500 characters.");
+
+    private static DateOnly? Day(string? value, string name) =>
+        string.IsNullOrWhiteSpace(value) ? null
+        : DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) && day.Year is > 1970 and < 2200 ? day
+        : throw MailError.InvalidArgument($"{name} must be a date such as 2026-12-31.");
+}

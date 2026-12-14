@@ -57,3 +57,12 @@ The three reviewers were Claude agents, like the authors. Codex CLI (model `gpt-
 ## Still unresolved
 
 Reasoned from source code and awaiting a test: behaviour of the macOS Keychain (Q-03), a rejected MailKit command running later (Q-04), over-long values (Q-05), Yahoo's folder limit (Q-13), clients reading saved files (A-09), and a forged credential service on Linux and protection against older vaults (MM-003), and memory limits before parsing (Q-14).
+
+## Code review of the pilot (2026-12-14)
+
+Codex CLI reviewed the code in pull request 1 and advised against merging. It reported 20 findings. All were accepted, two of them with changes:
+
+- **Nested emails (finding 8).** MailKit builds the whole structure before we can limit it. Measured: 20,000 nested levels took 882 MB for a moment, without a crash. The data limit per operation was lowered from 32 to 12 MB. A hostile **mail server** can still make the program use much memory or stop. This is accepted for the pilot.
+- **100 MB per call (finding 13).** The limit now counts the size the server states, also for failed transfers. A server that states a wrong size can exceed it by one file of at most 25 MB.
+
+The most important ones were that simple emails were read together with their headers, that a forged sender could choose the recipients of a reply, and that an uncertain draft could be saved twice. The fake mail server had hidden the first one, because it answered differently from real servers.
