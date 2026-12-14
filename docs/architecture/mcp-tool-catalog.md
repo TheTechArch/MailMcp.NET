@@ -2,6 +2,8 @@
 
 Preliminary contracts. Token figures are **estimates** (about 4 characters per token) to be replaced by measurements in MM-011 and MM-024. Limits come from the [protocol analysis](mcp-protocol-analysis.md#clients).
 
+**Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search` and `mail_read`. Not yet built in them: snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning. Calls for one account share a single connection.
+
 ## Overview
 
 | Tool | Capability | Phase | Read-only | Destructive | Idempotent | Open world |

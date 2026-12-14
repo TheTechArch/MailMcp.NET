@@ -1,0 +1,48 @@
+using System.Text.RegularExpressions;
+
+namespace MailMcp.Accounts;
+
+/// <summary>What an account may be used for. Only <see cref="Read"/> is implemented so far (ADR-0007).</summary>
+[Flags]
+public enum Capability
+{
+    None = 0,
+    Read = 1,
+}
+
+/// <summary>Both modes are encrypted. There is deliberately no plaintext or "automatic" choice (SEC-07).</summary>
+public enum TlsMode
+{
+    Implicit,
+    StartTls,
+}
+
+/// <summary>
+/// One mailbox: where the secret goes and what may be done with it, kept together with the secret (ADR-0008).
+/// </summary>
+public sealed partial record Account
+{
+    public required string Alias { get; init; }
+
+    /// <summary>Random per registration, so a reused alias cannot revive old references (ADR-0006).</summary>
+    public required string Tag { get; init; }
+
+    public required string Address { get; init; }
+    public required string Host { get; init; }
+    public required int Port { get; init; }
+    public required TlsMode Tls { get; init; }
+    public required string UserName { get; init; }
+    public required string Password { get; init; }
+    public required Capability Capabilities { get; init; }
+
+    public static bool IsValidAlias(string? value) => value is not null && AliasPattern().IsMatch(value);
+
+    public static string NewTag() =>
+        System.Security.Cryptography.RandomNumberGenerator.GetString("abcdefghijkmnpqrstuvwxyz23456789", 6);
+
+    /// <summary>Keeps the password out of logs, exceptions and test output.</summary>
+    public override string ToString() => $"Account {Alias}";
+
+    [GeneratedRegex(@"\A[a-z0-9-]{1,32}\z")]
+    private static partial Regex AliasPattern();
+}

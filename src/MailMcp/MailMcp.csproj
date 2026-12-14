@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>mailmcp</AssemblyName>
+    <RootNamespace>MailMcp</RootNamespace>
+    <RollForward>Major</RollForward>
+    <Version>0.0.1-pilot</Version>
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="AngleSharp" />
+    <PackageReference Include="MailKit" />
+    <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MailMcp.Tests" />
+  </ItemGroup>
+</Project>
