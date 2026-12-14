@@ -46,6 +46,7 @@
 | FR-READ-14 | Find messages waiting for a reply | Should | 4 | UC-04 | Two directions, waiting for me and waiting for others; excludes bulk mail; on a test mailbox labelled by the owner, at least 90% precision and 80% recall |
 | FR-READ-15 | Trust signals | Should | 2 | UC-03 | Reports removed hidden text, removed invisible characters and differing Reply-To. No sender-authentication verdict in v0.1: a sender can write the same header, and a message added over IMAP may never have passed the provider's check |
 | FR-READ-16 | Outdated references are detected | Must | 2 | UC-02 | When UIDVALIDITY changed, the message is gone, or the account was removed and its alias reused, the call fails with `stale_reference` and never returns another message. Tested with one alias used for two mailboxes that have identical UIDs |
+| FR-READ-18 | Find a message by its `Message-ID` | Must | 2 | UC-04, UC-17 | An exact `Message-ID`, with or without angle brackets, finds the message after it was moved to another searched folder. Every match is returned, since senders can repeat an identifier; partial matches are left out; no match gives an empty result that names the folders searched |
 | FR-READ-17 | Limited folder view is visible | Must | 2 | UC-02 | When a provider shows only part of a folder, such as Yahoo's default of 1,000 messages, results carry the warning `folder_view_limited` |
 
 ## Attachments

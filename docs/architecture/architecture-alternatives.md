@@ -53,6 +53,7 @@ Each was evaluated against a simple test: does a v0.1 use case fail without it?
 | Deduplication | Gmail labels, several accounts | Small | Mark duplicates within a search result by `Message-ID`; never hide them |
 | Conversation reconstruction | Essential for UC-03 | Moderate | **In v0.1** |
 | Waiting-for-reply detection | Everyday value; not seen among the features we reviewed | Moderate; must read Sent as well | Phase 4 |
+| Address book, follow-up list | Everyday value | Personal data to store and protect; duplicates what files and skills can do | Not in the server; kept in the user's [private files](skills-and-private-data.md) |
 | Automated processing | Convenience | Lets a stranger start an agent | No |
 
 ## Build or contribute

@@ -54,6 +54,7 @@ Fetch in order: selected header fields, structure, size and flags first; then on
 | Body search may scan the entire folder and outlast the call | Without dates, limit it to the last 90 days and return the window used. Search in blocks of UIDs, newest first, and keep the last block examined in the cursor. If not even one block finishes, return `timeout` with advice to narrow the search |
 | Non-ASCII text may be refused | Return `unsupported_by_server`; never change the term silently. MailKit retries by itself with damaged characters, so after any `BADCHARSET` reply discard the result and the connection |
 | Messages marked as deleted still exist | Leave them out of every search |
+| `Message-ID` has no search key of its own, and a header search matches parts of a value | Use `HEADER Message-ID`, then fetch the header of each candidate and keep exact matches only |
 | "Has attachment" is not an IMAP criterion | Check structure of candidates, at most 500 per call, with a cursor to continue |
 | SORT is optional | Order by UID, newest first, within a folder; merge folders by received date, taking the next entry of each. Across folders the order is therefore approximate, and the tool says so |
 

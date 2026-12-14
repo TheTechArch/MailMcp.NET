@@ -93,9 +93,9 @@ Example: `{ "account": "press", "contains": "press" }`
 
 | | |
 |---|---|
-| Description for the AI | Find emails by sender, subject, text, date, or unread or flagged state, in one or more folders and accounts. Returns short entries, roughly newest first. Name only the accounts the user means: search words are sent to each one's mail provider. Use limit 0 to only count. Text matching is done by the mail server and can differ between providers. |
-| Input | `accounts?` (required when several are readable), `folders?` (path or role, default `inbox`, at most 10), `from?`, `to?`, `subject?`, `text?`, `since?`, `before?`, `unread?`, `flagged?`, `hasAttachments?`, `snippet?` = false, `limit?` = 20 (0 to 50), `cursor?` |
-| Output | Per item: `ref`, `received`, `unread`, `flagged`, `answered`, `size`, `attachmentCount`, `duplicateOf?`, `untrusted { from, subject, snippet? }`. Overall: `matchCount` per folder with `isEstimate`, `searchedWindow?` |
+| Description for the AI | Find emails by sender, subject, text, date, Message-ID, or unread or flagged state, in one or more folders and accounts. Returns short entries, roughly newest first. Name only the accounts the user means: search words are sent to each one's mail provider. Use limit 0 to only count. Text matching is done by the mail server and can differ between providers. |
+| Input | `accounts?` (required when several are readable), `folders?` (path or role, default `inbox`, at most 10), `from?`, `to?`, `subject?`, `text?`, `messageId?`, `since?`, `before?`, `unread?`, `flagged?`, `hasAttachments?`, `snippet?` = false, `limit?` = 20 (0 to 50), `cursor?` |
+| Output | Per item: `ref`, `received`, `unread`, `flagged`, `answered`, `size`, `attachmentCount`, `duplicateOf?`, `untrusted { from, subject, snippet? }`. Overall: `matchCount` per folder with `isEstimate`, `searchedWindow?`, `searchedFolders?` |
 | Side effects | None. Folders opened read-only |
 | Extra errors | `unsupported_by_server` (character set), `partial`. Warning `folder_view_limited` (FR-READ-17) |
 | Paging | Cursor. New mail does not shift pages |
@@ -103,6 +103,7 @@ Example: `{ "account": "press", "contains": "press" }`
 | Size | About 80 tokens per item, 120 with snippet. 20 items: 1,600. The size limit is reached at roughly 45 to 50 items, or about 30 with snippets; 50 is the maximum, not a promise |
 
 - `text` without a date covers the last 90 days, and `searchedWindow` says so.
+- `messageId` must match exactly; angle brackets are optional. Without `folders`, it searches Inbox, Archive, Sent and, where it exists, All, instead of only the inbox. `searchedFolders` lists them. The result may hold several messages, because senders control this header (FR-READ-18).
 - `matchCount` may be missing with `hasAttachments`, which requires checking messages individually.
 - Order is exact within one folder (by UID). Across folders, the next entry of each is merged by received date, so an old message moved recently can appear early. `received` is in every entry.
 - `since` is inclusive and `before` exclusive, in the user's local time zone.

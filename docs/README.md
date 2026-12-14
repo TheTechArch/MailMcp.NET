@@ -61,6 +61,7 @@ Each subject has one home. Other documents link to it.
 | IMAP, SMTP and MIME behaviour | [email-protocol-analysis](architecture/email-protocol-analysis.md) |
 | MCP specification and clients | [mcp-protocol-analysis](architecture/mcp-protocol-analysis.md) |
 | Tool contracts | [mcp-tool-catalog](architecture/mcp-tool-catalog.md) |
+| Using it with skills, contacts and follow-up notes | [skills-and-private-data](architecture/skills-and-private-data.md) |
 | Sign-in and secrets | [authentication-and-credentials](architecture/authentication-and-credentials.md) |
 | Threats (`T`) and residual risk | [threat-model](architecture/threat-model.md) |
 | Tests | [testing-strategy](engineering/testing-strategy.md) |

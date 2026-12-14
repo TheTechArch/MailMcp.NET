@@ -33,6 +33,7 @@ The personas are representative and hypothetical. No user interviews were held (
 | UC-14 | Build a dated timeline or evidence list from mail | Amina, Erik | Phase 2 |
 | UC-15 | Summarize machine-generated mail: backup, monitoring and DMARC reports. Compressed reports are saved; the AI client must unpack them | Lars | Phase 2 |
 | UC-16 | Compare document versions received over time, such as price lists or contracts | Kari, Sofia | Phase 2 |
+| UC-17 | Keep own contacts and follow-up notes in private files, and let skills combine them with mail ([setup](../architecture/skills-and-private-data.md)) | Kari, Jonas | Phase 3 |
 
 ## UC-13: press-material workflow
 

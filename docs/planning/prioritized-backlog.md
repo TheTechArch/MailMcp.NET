@@ -30,7 +30,7 @@ Order within a phase is the suggested order of work. No GitHub issues have been 
 |---|---|---|---|---|---|
 | MM-020 | Folders, roles, counts | M | MM-009, MM-011 | FR-READ-01, FR-READ-02, FR-READ-17 | Works with and without SPECIAL-USE; capped folder is reported |
 | MM-021 | Message references | S | MM-009 | FR-READ-16 | Property tests with unusual folder names; reused alias gives `stale_reference` |
-| MM-022 | Search and cursor | L | MM-020, MM-021, MM-023 | FR-READ-03, FR-READ-04, FR-READ-05, FR-READ-06, FR-READ-13, FR-ACC-08, NFR-PERF-03, NFR-PERF-04, SEC-08 | Paging tests with mail arriving meanwhile, failed folders and a search that never finishes |
+| MM-022 | Search and cursor | L | MM-020, MM-021, MM-023 | FR-READ-03, FR-READ-04, FR-READ-05, FR-READ-06, FR-READ-13, FR-READ-18, FR-ACC-08, NFR-PERF-03, NFR-PERF-04, SEC-08 | Paging tests with mail arriving meanwhile, failed folders and a search that never finishes; message found by `Message-ID` after a move, and two messages sharing one |
 | MM-023 | Text extraction and cleaning | L | MM-002 | FR-READ-07, FR-READ-15, SEC-09, SEC-10, SEC-13 | Character-set and hidden-text corpus passes |
 | MM-024 | `mail_read` | M | MM-021, MM-023 | FR-READ-08, FR-READ-09, FR-READ-10, FR-READ-12, FR-ATT-01, SEC-08, SEC-20 | Flags unchanged, shown by transcript; stateful character set and HTML element crossing a fetch boundary |
 | MM-025 | `mail_get_thread` | M | MM-022 | FR-READ-11 | Conversation across Inbox and Sent rebuilt; limits reported |
@@ -49,7 +49,7 @@ Order within a phase is the suggested order of work. No GitHub issues have been 
 | MM-042 | `mail_create_draft` with outbox attachments | M | MM-040, MM-041 | FR-COMP-01, FR-COMP-14, FR-ATT-07, SEC-08, SEC-12, NFR-REL-03 | Draft opens in two mail programs; crash between saving and journal is recovered; answer lost after saving gives no second draft |
 | MM-043 | `doctor`, accessible command line | M | MM-010 | FR-CLI-03, NFR-USE-02 | Output free of addresses and secrets |
 | MM-044 | Release process: packages, provenance, SBOM, trusted publishing, registry entry | L | MM-002 | SEC-22, NFR-PORT-01 | Trial release to a test feed |
-| MM-045 | User documentation, limits page, security policy | M | MM-042 | - | Residual risks stated in the README |
+| MM-045 | User documentation, limits page, security policy, guide to skills and private data | M | MM-042 | - | Residual risks stated in the README; the `press-material` example has been run with test data |
 | MM-046 | **Person:** client and provider checklists | M | MM-042, MM-044 | NFR-COMP-02 | Results dated and recorded; presets that were run become *demonstrated* |
 | MM-047 | **Person:** three first-time users | S | MM-044, MM-045 | NFR-USE-01 | Times and obstacles recorded |
 | MM-048 | Soak test and size of tool definitions | S | MM-042 | NFR-REL-05, NFR-PERF-05 | Report |

@@ -36,6 +36,7 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 | FR-READ-14 | Should | 4 | UC-04 | [0004](../architecture/adr/0004-mailkit-behind-mail-module.md), [0006](../architecture/adr/0006-message-references.md) | MM-054 | Integration with labelled mailbox |
 | FR-READ-15 | Should | 2 | UC-03 | [0004](../architecture/adr/0004-mailkit-behind-mail-module.md), [0006](../architecture/adr/0006-message-references.md) | MM-023 | Unit with corpus |
 | FR-READ-16 | Must | 2 | UC-02 | [0004](../architecture/adr/0004-mailkit-behind-mail-module.md), [0006](../architecture/adr/0006-message-references.md) | MM-021 | Full IMAP |
+| FR-READ-18 | Must | 2 | UC-04, UC-17 | [0004](../architecture/adr/0004-mailkit-behind-mail-module.md), [0006](../architecture/adr/0006-message-references.md) | MM-022 | Integration |
 | FR-READ-17 | Must | 2 | UC-02 | [0004](../architecture/adr/0004-mailkit-behind-mail-module.md), [0006](../architecture/adr/0006-message-references.md) | MM-020 | Protocol faults |
 | FR-ATT-01 | Must | 2 | UC-05 | [0007](../architecture/adr/0007-server-side-capabilities.md) | MM-024 | Integration |
 | FR-ATT-02 | Must | 2 | UC-05, UC-13, UC-15 | [0007](../architecture/adr/0007-server-side-capabilities.md) | MM-026 | Integration |
@@ -147,7 +148,7 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 | UC-01 Triage: summarize unread mail and point out what matters | FR-READ-01, FR-READ-02, FR-READ-03, FR-READ-06, FR-READ-10, FR-READ-13 |
 | UC-02 Search past correspondence | FR-READ-01, FR-READ-03, FR-READ-04, FR-READ-05, FR-READ-16, FR-READ-17 |
 | UC-03 Understand a conversation and extract facts, citing the message | FR-READ-07, FR-READ-08, FR-READ-09, FR-READ-11, FR-READ-15 |
-| UC-04 Find messages that still need a reply, from me or from others | FR-READ-14 |
+| UC-04 Find messages that still need a reply, from me or from others | FR-READ-14, FR-READ-18 |
 | UC-05 Collect attachments for analysis | FR-ATT-01, FR-ATT-02, FR-ATT-03, FR-ATT-04, FR-ATT-05 |
 | UC-06 Draft a reply or follow-up for review | FR-ATT-07, FR-COMP-01, FR-COMP-14, FR-COMP-02, FR-COMP-03, FR-COMP-04, FR-COMP-05, FR-COMP-06 |
 | UC-07 Organize the mailbox: flag, move, archive, trash | FR-ORG-01, FR-ORG-02, FR-ORG-03, FR-ORG-04, FR-ORG-05, FR-ORG-06, FR-ORG-07 |
@@ -160,9 +161,10 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 | UC-14 Build a dated timeline or evidence list from mail | Same tools as UC-02 and UC-03 |
 | UC-15 Summarize machine-generated mail: backup, monitoring and DMARC reports. Compressed reports are saved; the AI client must unpack them | FR-READ-12, FR-ATT-02 |
 | UC-16 Compare document versions received over time, such as price lists or contracts | Same tools as UC-02 and UC-05 |
+| UC-17 Keep own contacts and follow-up notes in private files, and let skills combine them with mail ([setup](../architecture/skills-and-private-data.md)) | FR-READ-18 |
 
 ## Totals
 
 | Must | Should | Could | Won't | All |
 |---|---|---|---|---|
-| 76 | 31 | 6 | 10 | 123 |
+| 77 | 31 | 6 | 10 | 124 |
