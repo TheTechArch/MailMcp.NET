@@ -2,12 +2,14 @@ using System.Text.RegularExpressions;
 
 namespace MailMcp.Accounts;
 
-/// <summary>What an account may be used for. Only <see cref="Read"/> is implemented so far (ADR-0007).</summary>
+/// <summary>What an account may be used for (ADR-0007). Saved as a number, so values never change.</summary>
 [Flags]
 public enum Capability
 {
     None = 0,
     Read = 1,
+    Download = 2,
+    Draft = 4,
 }
 
 /// <summary>Both modes are encrypted. There is deliberately no plaintext or "automatic" choice (SEC-07).</summary>
@@ -34,6 +36,17 @@ public sealed partial record Account
     public required string UserName { get; init; }
     public required string Password { get; init; }
     public required Capability Capabilities { get; init; }
+
+    // Not required: accounts saved by earlier versions do not have these.
+
+    /// <summary>The name recipients see.</summary>
+    public string? DisplayName { get; init; }
+
+    /// <summary>Attachments are saved here and nowhere else.</summary>
+    public string? DownloadFolder { get; init; }
+
+    /// <summary>Confirmed by the user, because some servers act on messages saved in certain folders.</summary>
+    public string? DraftsFolder { get; init; }
 
     public static bool IsValidAlias(string? value) => value is not null && AliasPattern().IsMatch(value);
 

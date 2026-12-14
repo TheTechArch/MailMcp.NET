@@ -49,6 +49,12 @@ public sealed class FakeImapServer : IAsyncDisposable
     public string? DropOnceOn { get; set; }
     public string? FloodOn { get; set; }
 
+    /// <summary>Saves the message and then drops the connection, so that the answer is lost.</summary>
+    public bool LoseAppendAnswer { get; set; }
+
+    public bool RefuseAppend { get; set; }
+    public bool ReportAppendedUid { get; set; } = true;
+
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     public FakeImapServer()
@@ -108,7 +114,7 @@ public sealed class FakeImapServer : IAsyncDisposable
 
         async Task Send(string text) => await stream.WriteAsync(Encoding.Latin1.GetBytes(text));
 
-        const string capabilities = "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE AUTH=PLAIN SASL-IR";
+        const string capabilities = "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE UIDPLUS AUTH=PLAIN SASL-IR";
         await Send($"* OK [CAPABILITY {capabilities}] ready\r\n");
         FakeFolder? open = null;
 
@@ -122,7 +128,7 @@ public sealed class FakeImapServer : IAsyncDisposable
                 (verb, rest) = ("UID " + sub[0].ToUpperInvariant(), sub.Length > 1 ? sub[1] : "");
             }
 
-            Commands.Enqueue(verb is "AUTHENTICATE" or "LOGIN" ? verb : $"{verb} {rest}".Trim());
+            Commands.Enqueue(verb is "AUTHENTICATE" or "LOGIN" or "APPEND" ? verb : $"{verb} {rest}".Trim());
             if (HangOn == verb)
             {
                 await Task.Delay(Timeout.Infinite, _stop.Token);
@@ -178,6 +184,25 @@ public sealed class FakeImapServer : IAsyncDisposable
                 case "UID FETCH":
                     await FetchAsync(open!, rest, Send);
                     await Send($"{tag} OK done\r\n");
+                    break;
+                case "APPEND":
+                    var first = rest.IndexOf(") \"", StringComparison.Ordinal);
+                    var target = Folders[rest.Split(" (")[0].Trim('"')];
+                    if (RefuseAppend)
+                    {
+                        await Send($"{tag} NO server-text-marker\r\n");
+                        break;
+                    }
+
+                    var uid = target.Messages.Select(m => m.Uid).DefaultIfEmpty().Max() + 1;
+                    target.Messages.Add(new FakeMessage { Uid = uid, Raw = rest[(first + 3)..rest.LastIndexOf('"')], Flags = [.. rest[(rest.IndexOf('(') + 1)..first].Split(' ')] });
+                    if (LoseAppendAnswer)
+                    {
+                        LoseAppendAnswer = false;
+                        return;
+                    }
+
+                    await Send(ReportAppendedUid ? $"{tag} OK [APPENDUID {target.UidValidity} {uid}] done\r\n" : $"{tag} OK done\r\n");
                     break;
                 case "UNSELECT" or "CLOSE":
                     open = null;

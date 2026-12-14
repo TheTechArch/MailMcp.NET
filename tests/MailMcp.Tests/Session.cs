@@ -38,12 +38,12 @@ public sealed class Session : IAsyncDisposable
     public McpClient Client { get; private set; } = null!;
     public StringWriter Log { get; } = new();
 
-    private Session(MemoryVault vault, Stream input, Stream output, bool trustTestCertificate)
+    private Session(MemoryVault vault, Stream input, Stream output, bool trustTestCertificate, string journalFolder)
     {
         Vault = vault;
         var gate = new Gate(vault);
         _connections = new Connections(gate) { CertificateCheckForTests = trustTestCertificate ? (_, _, _, _) => true : null };
-        _server = Server.RunAsync(new StreamServerTransport(input, output, "mailmcp"), gate, _connections, Log, _stop.Token);
+        _server = Server.RunAsync(new StreamServerTransport(input, output, "mailmcp"), gate, _connections, new Journal(journalFolder), Log, _stop.Token);
     }
 
     public static Account AccountFor(FakeImapServer server, string alias = "work") => new()
@@ -52,12 +52,12 @@ public sealed class Session : IAsyncDisposable
         Tls = TlsMode.Implicit, UserName = server.User, Password = server.Password, Capabilities = Capability.Read,
     };
 
-    public static async Task<Session> StartAsync(IEnumerable<Account> accounts, bool trustTestCertificate = true)
+    public static async Task<Session> StartAsync(IEnumerable<Account> accounts, bool trustTestCertificate = true, string? journalFolder = null)
     {
         var vault = new MemoryVault();
         vault.Accounts.AddRange(accounts);
         Pipe toServer = new(), toClient = new();
-        var session = new Session(vault, toServer.Reader.AsStream(), toClient.Writer.AsStream(), trustTestCertificate);
+        var session = new Session(vault, toServer.Reader.AsStream(), toClient.Writer.AsStream(), trustTestCertificate, journalFolder ?? Path.Combine(Path.GetTempPath(), "mailmcp-no-journal"));
         session.Client = await McpClient.CreateAsync(
             new StreamClientTransport(toServer.Writer.AsStream(), toClient.Reader.AsStream()),
             cancellationToken: TestContext.Current.CancellationToken);

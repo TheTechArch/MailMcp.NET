@@ -117,7 +117,7 @@ public sealed class Search(Gate gate, Connections connections)
     {
         try
         {
-            return await connections.ReadAsync(grant, async (client, token) =>
+            return await connections.RunAsync(grant, async (client, token) =>
             {
                 var scans = new List<FolderScan>();
                 var targets = cursor is null

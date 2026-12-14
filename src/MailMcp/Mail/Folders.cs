@@ -59,6 +59,21 @@ internal static class Folders
             ? "inbox"
             : ByAttribute.Where(a => folder.Attributes.HasFlag(a.Attribute)).Select(a => a.Role).FirstOrDefault();
 
+    /// <summary>Opens the folder and finds the message, or reports that the reference is no longer valid.</summary>
+    public static async Task<(IMailFolder Folder, IMessageSummary Summary)> OpenMessageAsync(
+        ImapClient client, MessageRef reference, FetchRequest fields, CancellationToken ct)
+    {
+        var folder = await OpenReadOnlyAsync(client, reference.Folder, ct);
+        if (folder.UidValidity != reference.UidValidity)
+        {
+            throw MailError.Stale();
+        }
+
+        var uid = new UniqueId(reference.UidValidity, reference.Uid);
+        var summary = (await folder.FetchAsync([uid], fields, ct)).FirstOrDefault(s => s.UniqueId.Id == uid.Id);
+        return summary is null || summary.Flags?.HasFlag(MessageFlags.Deleted) == true ? throw MailError.Stale() : (folder, summary);
+    }
+
     /// <summary>Opens with EXAMINE, so nothing done here can change the folder (FR-READ-10).</summary>
     public static async Task<IMailFolder> OpenReadOnlyAsync(ImapClient client, string path, CancellationToken ct)
     {

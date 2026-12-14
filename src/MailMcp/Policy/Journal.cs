@@ -1,0 +1,87 @@
+using System.Text.Json;
+using MailMcp.Accounts;
+
+namespace MailMcp.Policy;
+
+/// <summary>A draft we saved or were about to save. Holds no addresses, subject or text, only a hash of the request.</summary>
+/// <param name="Saved">False from just before saving until the mail server has confirmed it.</param>
+public sealed record JournalEntry(
+    string AccountTag, string RequestId, string RequestHash, string DraftId, string MessageId, string Folder,
+    DateTimeOffset Created, bool Saved, string? Ref);
+
+/// <summary>
+/// Remembers drafts across calls, processes and restarts, so repeating a request never gives a second one
+/// (FR-COMP-14).
+/// </summary>
+public sealed class Journal(string folder)
+{
+    private static readonly TimeSpan Keep = TimeSpan.FromDays(180);
+
+    private readonly string _path = Path.Combine(folder, "drafts.json");
+
+    public static Journal ForCurrentUser() => new(UserFolder.Path);
+
+    public JournalEntry? Find(string accountTag, string requestId) =>
+        Read().FirstOrDefault(e => e.AccountTag == accountTag && e.RequestId == requestId);
+
+    /// <summary>Adds the entry, unless another process has just added one for the same request.</summary>
+    public bool TryAdd(JournalEntry entry)
+    {
+        var added = false;
+        Change(entries =>
+        {
+            added = !entries.Any(e => Same(e, entry));
+            return added ? [.. entries, entry] : entries;
+        });
+        return added;
+    }
+
+    public void Replace(JournalEntry entry) => Change(entries => [.. entries.Where(e => !Same(e, entry)), entry]);
+
+    public void Remove(JournalEntry entry) => Change(entries => [.. entries.Where(e => !Same(e, entry))]);
+
+    private static bool Same(JournalEntry a, JournalEntry b) => a.AccountTag == b.AccountTag && a.RequestId == b.RequestId;
+
+    private void Change(Func<List<JournalEntry>, List<JournalEntry>> change)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            using var held = UserFolder.Lock(Path.Combine(folder, "drafts.lock"),
+                () => new MailError("busy", "Another mailmcp process is saving a draft. Try again."));
+            var entries = change(Read()).Where(e => DateTimeOffset.UtcNow - e.Created < Keep);
+            var temporary = _path + ".new";
+            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(file, entries);
+                file.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporary, _path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw Unusable(e);
+        }
+    }
+
+    private List<JournalEntry> Read()
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<List<JournalEntry>>(File.ReadAllBytes(_path)) ?? throw new JsonException();
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Starting over silently could save drafts twice.
+            throw Unusable(e);
+        }
+    }
+
+    private static MailError Unusable(Exception cause) => new("journal_unusable",
+        "The list of earlier drafts could not be read or written, so no draft was saved. The user can look at the file .mailmcp\\drafts.json in their profile folder.", cause);
+}

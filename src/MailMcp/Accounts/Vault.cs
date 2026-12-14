@@ -32,7 +32,6 @@ public interface IGenerationStore
 [SupportedOSPlatform("windows")]
 public sealed class RegistryGenerationStore(string keyPath = @"Software\MailMcp") : IGenerationStore
 {
-
     public long Get()
     {
         using var key = Registry.CurrentUser.OpenSubKey(keyPath);
@@ -58,13 +57,7 @@ public sealed class DpapiVault(string folder, IGenerationStore generations) : IV
     private readonly string _path = Path.Combine(folder, "vault.bin");
     private readonly string _lockPath = Path.Combine(folder, "vault.lock");
 
-    /// <summary>
-    /// Asks Windows for the profile folder instead of reading an environment variable (SEC-03). The profile root is
-    /// used because packaged desktop apps see a private copy of AppData.
-    /// </summary>
-    public static DpapiVault ForCurrentUser() => new(
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mailmcp"),
-        new RegistryGenerationStore());
+    public static DpapiVault ForCurrentUser() => new(UserFolder.Path, new RegistryGenerationStore());
 
     public VaultData Load()
     {
@@ -164,25 +157,8 @@ public sealed class DpapiVault(string folder, IGenerationStore generations) : IV
         File.Delete(previous);
     }
 
-    private FileStream AcquireLock()
-    {
-        var giveUp = DateTime.UtcNow.AddSeconds(10);
-        while (true)
-        {
-            try
-            {
-                return new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException) when (DateTime.UtcNow < giveUp)
-            {
-                Thread.Sleep(50);
-            }
-            catch (IOException)
-            {
-                throw new MailError("vault_busy", "Another mailmcp command is changing the accounts. Try again.");
-            }
-        }
-    }
+    private FileStream AcquireLock() => UserFolder.Lock(_lockPath,
+        () => new MailError("vault_busy", "Another mailmcp command is changing the accounts. Try again."));
 
     private static MailError Unreadable(Exception cause) => new("vault_unreadable",
         "The saved accounts could not be read. They are encrypted for the Windows user who created them.", cause);

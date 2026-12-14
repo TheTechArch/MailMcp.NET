@@ -2,7 +2,12 @@
 
 Preliminary contracts. Token figures are **estimates** (about 4 characters per token) to be replaced by measurements in MM-011 and MM-024. Limits come from the [protocol analysis](mcp-protocol-analysis.md#clients).
 
-**Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search` and `mail_read`. Not yet built in them: snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning. Calls for one account share a single connection.
+**Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search`, `mail_read`, `mail_save_attachments` and `mail_create_draft`. Not yet built in them:
+- Snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning.
+- `mail_save_attachments`: `detectedType` and progress reports. At most 30 files per call. Unknown file types are saved as `.bin`, and a per-account setting for refused types does not exist.
+- `mail_create_draft`: `forward`, attachments from the outbox folder, and `from`. Added: `quoteOriginal`, on by default. Recipients given for a reply are added to the original ones. A repeated call returns no recipients, because the journal holds none. Additional errors: `draft_refused`, `journal_unusable`.
+
+Calls for one account share one connection, and saving attachments uses a second one.
 
 ## Overview
 

@@ -7,11 +7,15 @@ using MailMcp.Tools;
 using ModelContextProtocol.Server;
 
 const string Help = """
-    mailmcp: lets an AI assistant search and read your email, read-only
+    mailmcp: lets an AI assistant search and read your email. It cannot send.
 
       mailmcp account add            add a mailbox (asks for server and password)
       mailmcp account list           show saved accounts, without passwords
       mailmcp account test [name]    check connection and sign-in
+      mailmcp account allow <name> <read|download|draft>
+                                     allow more: download saves attachments, draft writes drafts
+      mailmcp account deny <name> <read|download|draft>
+                                     take a permission away
       mailmcp account remove <name>  remove an account and its saved password
       mailmcp setup claude-code      show the command that connects Claude Code
       mailmcp serve [--account <name>]
@@ -46,6 +50,10 @@ try
             return await accounts.TestAsync(null, stop.Token);
         case ["account", "test", var name]:
             return await accounts.TestAsync(name, stop.Token);
+        case ["account", "allow", var name, var what]:
+            return await accounts.AllowAsync(name, what, stop.Token);
+        case ["account", "deny", var name, var what]:
+            return accounts.Deny(name, what);
         case ["account", "remove", var name]:
             return accounts.Remove(name);
         case ["vault", "trust-current"]:
@@ -79,6 +87,6 @@ static async Task<int> ServeAsync(IVault vault, string? onlyAccount, Cancellatio
 {
     var gate = new Gate(vault, onlyAccount);
     await using var connections = new Connections(gate);
-    await Server.RunAsync(new StdioServerTransport("mailmcp"), gate, connections, Console.Error, ct);
+    await Server.RunAsync(new StdioServerTransport("mailmcp"), gate, connections, Journal.ForCurrentUser(), Console.Error, ct);
     return 0;
 }

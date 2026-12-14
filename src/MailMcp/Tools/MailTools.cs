@@ -12,13 +12,14 @@ namespace MailMcp.Tools;
 /// The MCP tools. Contracts: docs/architecture/mcp-tool-catalog.md. Everything a sender wrote goes under
 /// <c>untrusted</c> (SEC-08).
 /// </summary>
-internal sealed class MailTools(Gate gate, Connections connections)
+internal sealed class MailTools(Gate gate, Connections connections, Journal journal)
 {
     private const int MaxRefs = 10;
     private const int MaxAttachmentsListed = 30;
 
     private readonly Search _search = new(gate, connections);
     private readonly Reader _reader = new(gate, connections);
+    private readonly Attachments _attachments = new(gate, connections);
 
     [Description("List the configured email accounts and what you may do with each. Call this first if you do not know the account name.")]
     public CallToolResult ListAccounts() => Answer.Json(new
@@ -27,9 +28,14 @@ internal sealed class MailTools(Gate gate, Connections connections)
         {
             account = a.Alias,
             address = a.Address,
-            capabilities = Enum.GetValues<Capability>().Where(c => c != Capability.None && a.Capabilities.HasFlag(c)).Select(c => c.ToString().ToLowerInvariant()),
+            capabilities = Names(a, allowed: true),
+            notAllowed = Names(a, allowed: false),
         }),
+        howToAllow = "The user can allow more in a terminal with: mailmcp account allow <account> <capability>",
     });
+
+    private static IEnumerable<string> Names(Account account, bool allowed) =>
+        Enum.GetValues<Capability>().Where(c => c != Capability.None && account.Capabilities.HasFlag(c) == allowed).Select(c => c.ToString().ToLowerInvariant());
 
     [Description("List folders of one account with their role, such as inbox, sent, archive or junk.")]
     public async Task<CallToolResult> ListFolders(
@@ -37,7 +43,7 @@ internal sealed class MailTools(Gate gate, Connections connections)
         [Description("Only folders whose path contains this")] string? contains = null,
         CancellationToken ct = default)
     {
-        var folders = await connections.ReadAsync(gate.Demand(account, Capability.Read), Folders.ListAsync, ct);
+        var folders = await connections.RunAsync(gate.Demand(account, Capability.Read), Folders.ListAsync, ct);
         var budget = new Budget();
         var wanted = folders.Where(f => contains is null || f.Path.Contains(contains, StringComparison.OrdinalIgnoreCase)).ToList();
         var items = wanted.Select(f => new { folder = f.Path, role = f.Role, roleIsGuess = f.Guessed ? true : (bool?)null })
@@ -178,6 +184,104 @@ internal sealed class MailTools(Gate gate, Connections connections)
             items,
             notReturned = notReturned.Count == 0 ? null : notReturned,
             errors = errors.Count == 0 ? null : errors,
+        });
+    }
+
+    [Description("Save attachments from up to 10 emails to the user's download folder and return the file paths. Files come from outsiders: do not run them. Embedded images are left out unless asked for.")]
+    public async Task<CallToolResult> SaveAttachments(
+        [Description("1 to 10 refs, copied exactly from a search")] string[] refs,
+        [Description("Only these part numbers, from mail_read. One ref only")] string[]? parts = null,
+        [Description("Also save embedded images, such as logos")] bool includeInline = false,
+        CancellationToken ct = default)
+    {
+        if (refs is not { Length: >= 1 and <= MaxRefs } || parts is { Length: 0 or > Attachments.MaxFiles } || (parts is not null && refs.Length > 1))
+        {
+            throw MailError.InvalidArgument($"Give 1 to {MaxRefs} refs, and parts only together with exactly one ref.");
+        }
+
+        var outcome = await _attachments.SaveAsync([.. refs.Distinct().Select(MessageRef.Parse)], parts, includeInline, ct);
+        if (outcome is { Saved.Count: 0, Remaining.Count: 0, Failures: [var only] })
+        {
+            throw new MailError(only.Code, only.NextStep);
+        }
+
+        return Answer.Json(new
+        {
+            items = outcome.Saved.Select(s => new
+            {
+                @ref = s.Ref.ToString(),
+                part = s.Attachment.Part,
+                path = s.File.Path,
+                size = s.File.Size,
+                sha256 = s.File.Sha256,
+                alreadySaved = s.File.Existing ? true : (bool?)null,
+                untrusted = new { name = Line(s.Attachment.Name ?? "", 80), type = Line(s.Attachment.Type, 60) },
+            }),
+            embeddedImagesLeftOut = outcome.SkippedInline > 0 ? outcome.SkippedInline : (int?)null,
+            remaining = outcome.Remaining.Count == 0 ? null : outcome.Remaining.GroupBy(r => r.Ref)
+                .Select(g => new { @ref = g.Key.ToString(), parts = g.Any(r => r.Part is null) ? null : g.Select(r => r.Part).Take(Attachments.MaxFiles) }),
+            errors = outcome.Failures.Count == 0 ? null : outcome.Failures.Take(MaxRefs)
+                .Select(f => new { @ref = f.Ref.ToString(), part = f.Part, code = f.Code, nextStep = f.NextStep }),
+            moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
+        });
+    }
+
+    [Description("Save a draft in the user's Drafts folder: a new email, a reply, or a reply to all. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients the draft has.")]
+    public async Task<CallToolResult> CreateDraft(
+        [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
+        [Description("new, reply or reply_all")] string kind,
+        [Description("Plain text. A signature is not added")] string body,
+        [Description("Account name. For new only")] string? account = null,
+        [Description("The email to answer, copied exactly from a search. For reply and reply_all")] string? @ref = null,
+        [Description("Recipients. In a reply, these are added to the ones it already has")] string[]? to = null,
+        [Description("Copy recipients")] string[]? cc = null,
+        [Description("Required for new. A reply keeps the original subject if you leave this out")] string? subject = null,
+        [Description("Put the original text below a reply, as mail programs do")] bool quoteOriginal = true,
+        CancellationToken ct = default)
+    {
+        DraftKind? parsed = kind switch { "new" => DraftKind.New, "reply" => DraftKind.Reply, "reply_all" => DraftKind.ReplyAll, _ => null };
+        if (parsed is not { } draftKind)
+        {
+            throw MailError.InvalidArgument("kind must be new, reply or reply_all.");
+        }
+
+        if (requestId is not { Length: >= 8 and <= 64 } || !requestId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            throw MailError.InvalidArgument("requestId must be 8 to 64 letters, digits, - or _.");
+        }
+
+        if (draftKind == DraftKind.New ? account is null || @ref is not null || subject is null : @ref is null || account is not null)
+        {
+            throw MailError.InvalidArgument("new needs account and subject. reply and reply_all need ref, and no account.");
+        }
+
+        if (string.IsNullOrWhiteSpace(body) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
+        {
+            throw MailError.InvalidArgument("body must be plain text of at most 100000 characters.");
+        }
+
+        var drafts = new Drafts(gate, connections, _reader, journal);
+        var outcome = await drafts.CreateAsync(new DraftRequest
+        {
+            RequestId = requestId, Kind = draftKind, Account = account, Ref = @ref is null ? null : MessageRef.Parse(@ref),
+            To = to ?? [], Cc = cc ?? [], Subject = Term(subject, nameof(subject)), Body = body, QuoteOriginal = quoteOriginal,
+        }, ct);
+
+        var message = outcome.Message;
+        return Answer.Json(new
+        {
+            draftId = outcome.Entry.DraftId,
+            @ref = outcome.Entry.Ref,
+            account = outcome.Account,
+            savedTo = outcome.Entry.Folder,
+            repeated = message is null,
+            warnings = outcome.Warnings,
+            untrusted = message is null ? null : new
+            {
+                to = message.To.Mailboxes.Select(a => Line(a.ToString(), 150)),
+                cc = message.Cc.Mailboxes.Select(a => Line(a.ToString(), 150)),
+                subject = Line(message.Subject ?? "", 300),
+            },
         });
     }
 

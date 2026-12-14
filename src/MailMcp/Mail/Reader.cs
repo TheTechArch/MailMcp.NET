@@ -6,10 +6,16 @@ using MimeKit;
 
 namespace MailMcp.Mail;
 
+/// <summary>
+/// Read from the raw headers. Decoding first would let a sender's display name turn into extra addresses.
+/// </summary>
+public sealed record People(
+    IReadOnlyList<MailboxAddress> From, IReadOnlyList<MailboxAddress> ReplyTo, IReadOnlyList<MailboxAddress> To, IReadOnlyList<MailboxAddress> Cc);
+
 /// <param name="ReplyTo">Only when it differs from the sender.</param>
 public sealed record MessageText(
     MessageRef Ref, DateTimeOffset Received, string From, string To, string Cc, string? ReplyTo, string Subject,
-    ExtractedText Text, IReadOnlyList<AttachmentInfo> Attachments, IReadOnlyDictionary<string, string> Headers);
+    ExtractedText Text, IReadOnlyList<AttachmentInfo> Attachments, IReadOnlyDictionary<string, string> Headers, People People);
 
 /// <summary>Reads one message without marking it as read.</summary>
 public sealed class Reader(Gate gate, Connections connections)
@@ -26,27 +32,13 @@ public sealed class Reader(Gate gate, Connections connections)
 
     /// <summary>Checks every account before anything is read.</summary>
     public IReadOnlyList<(MessageRef Ref, Grant Grant)> Demand(IEnumerable<MessageRef> refs) =>
-        [.. refs.Select(r =>
-        {
-            var grant = gate.Demand(r.Alias, Capability.Read);
-            return grant.Account.Tag == r.Tag ? (r, grant) : throw MailError.Stale();
-        })];
+        [.. refs.Select(r => (r, gate.Demand(r, Capability.Read)))];
 
     public Task<MessageText> ReadAsync(MessageRef reference, Grant grant, bool includeQuoted, CancellationToken ct) =>
-        connections.ReadAsync(grant, async (client, token) =>
+        connections.RunAsync(grant, async (client, token) =>
         {
-            var folder = await Folders.OpenReadOnlyAsync(client, reference.Folder, token);
-            if (folder.UidValidity != reference.UidValidity)
-            {
-                throw MailError.Stale();
-            }
-
+            var (folder, summary) = await Folders.OpenMessageAsync(client, reference, Fields, token);
             var uid = new UniqueId(reference.UidValidity, reference.Uid);
-            var summary = (await folder.FetchAsync([uid], Fields, token)).FirstOrDefault(s => s.UniqueId.Id == uid.Id);
-            if (summary is null || summary.Flags?.HasFlag(MessageFlags.Deleted) == true)
-            {
-                throw MailError.Stale();
-            }
 
             var text = ExtractedText.Empty;
             if (Parts.Text(summary) is { } part)
@@ -64,19 +56,21 @@ public sealed class Reader(Gate gate, Connections connections)
             }
 
             string Header(HeaderId id) => summary.Headers?[id] ?? "";
+            var people = new People(Addresses(summary, HeaderId.From), Addresses(summary, HeaderId.ReplyTo), Addresses(summary, HeaderId.To), Addresses(summary, HeaderId.Cc));
             return new MessageText(
                 reference, summary.InternalDate ?? DateTimeOffset.MinValue,
                 Header(HeaderId.From), Header(HeaderId.To), Header(HeaderId.Cc),
-                DifferentReplyTo(Header(HeaderId.From), Header(HeaderId.ReplyTo)),
+                IsDifferent(people) ? Header(HeaderId.ReplyTo) : null,
                 Header(HeaderId.Subject), text, [.. Parts.Attachments(summary)],
-                OnRequest.Where(id => Header(id).Length > 0).ToDictionary(id => id.ToHeaderName(), id => Header(id).Trim()));
+                OnRequest.Where(id => Header(id).Length > 0).ToDictionary(id => id.ToHeaderName(), id => Header(id).Trim()), people);
         }, ct);
 
-    private static string? DifferentReplyTo(string from, string replyTo)
-    {
-        static HashSet<string> Addresses(string header) => InternetAddressList.TryParse(header, out var list)
-            ? list.Mailboxes.Select(m => m.Address.ToLowerInvariant()).ToHashSet()
+    private static List<MailboxAddress> Addresses(IMessageSummary summary, HeaderId id) =>
+        summary.Headers?.FirstOrDefault(h => h.Id == id) is { } header && InternetAddressList.TryParse(header.RawValue, out var list)
+            ? [.. list.Mailboxes.Where(m => m.Address.Contains('@')).Take(200)]
             : [];
-        return replyTo.Length > 0 && !Addresses(replyTo).SetEquals(Addresses(from)) ? replyTo : null;
-    }
+
+    private static bool IsDifferent(People people) =>
+        people.ReplyTo.Count > 0
+        && !people.ReplyTo.Select(a => a.Address.ToLowerInvariant()).ToHashSet().SetEquals(people.From.Select(a => a.Address.ToLowerInvariant()));
 }

@@ -10,7 +10,7 @@ using MailMcp.Policy;
 namespace MailMcp.Mail;
 
 /// <summary>
-/// One IMAP connection per account, used by one operation at a time. MailKit clients cannot run commands in parallel,
+/// One IMAP connection per account, and a second one for saving files, each used by one operation at a time. MailKit clients cannot run commands in parallel,
 /// so calls for the same account wait for each other. A connection that failed or was interrupted is never reused.
 /// </summary>
 public sealed class Connections : IAsyncDisposable
@@ -32,11 +32,16 @@ public sealed class Connections : IAsyncDisposable
         _cleaning = CleanAsync();
     }
 
-    /// <summary>Runs a read-only operation. A connection that turns out to be dead is replaced once.</summary>
-    public async Task<T> ReadAsync<T>(Grant grant, Func<ImapClient, CancellationToken, Task<T>> operation, CancellationToken ct)
+    /// <summary>
+    /// Runs an operation. A connection that turns out to be dead is replaced once, so the operation can run twice and
+    /// must allow for that.
+    /// </summary>
+    /// <param name="files">Uses the second connection, so that saving a large file does not hold up reading.</param>
+    public async Task<T> RunAsync<T>(
+        Grant grant, Func<ImapClient, CancellationToken, Task<T>> operation, CancellationToken ct, bool files = false)
     {
         var account = grant.Account;
-        var slot = SlotFor(account.Tag);
+        var slot = SlotFor(files ? account.Tag + "/files" : account.Tag);
         await slot.Turn.WaitAsync(ct);
         try
         {
@@ -63,7 +68,7 @@ public sealed class Connections : IAsyncDisposable
                         (slot.Client, slot.Traffic) = await ConnectAsync(account, ct);
                     }
 
-                    slot.Traffic!.Restart();
+                    slot.Traffic!.Restart(files ? LimitedStream.FileLimit : LimitedStream.Limit);
                     return await operation(slot.Client!, ct);
                 }
                 catch (Exception e) when (e is IOException or SocketException or ProtocolException or ServiceNotConnectedException)

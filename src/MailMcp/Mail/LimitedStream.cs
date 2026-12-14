@@ -8,11 +8,15 @@ internal sealed class LimitedStream(Stream inner) : Stream
 {
     public const long Limit = 32 * 1024 * 1024;
 
+    /// <summary>Enough for an attachment of 25 MB in its transfer encoding.</summary>
+    public const long FileLimit = 48 * 1024 * 1024;
+
     private long _received;
+    private long _limit = Limit;
 
-    public bool Exceeded => _received > Limit;
+    public bool Exceeded => _received > _limit;
 
-    public void Restart() => _received = 0;
+    public void Restart(long limit = Limit) => (_received, _limit) = (0, limit);
 
     private int Count(int read)
     {

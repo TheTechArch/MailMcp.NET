@@ -2,12 +2,14 @@
 
 Lets an AI assistant search and read your email, at any mail host with IMAP. It runs on your own computer.
 
-**Status: early pilot for one user.** Windows and Claude Code only, read-only, not published. `MailMcp.NET` and `mailmcp` are working names.
+**Status: early pilot for one user.** Windows and Claude Code only, not published. `MailMcp.NET` and `mailmcp` are working names.
 
 ## What it can do
 
 - List accounts and folders, search, and read messages as plain text
-- It has **no function** for changing, deleting, moving or sending email, and reading does not mark mail as read
+- If you allow it: save attachments in one folder that you choose
+- If you allow it: write drafts and replies, which you check and send in your own mail program
+- It has **no function** for sending email, or for changing, moving or deleting it, and reading does not mark mail as read
 
 ## Set up
 
@@ -35,6 +37,23 @@ You need Windows, the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [
 
 Other commands: `account list`, `account test`, `account remove <name>`.
 
+### Allow attachments and drafts
+
+A new account can only be read. Allow more for each account, here one called `work`:
+
+```powershell
+.\artifacts\mailmcp\mailmcp.exe account allow work download
+```
+
+```powershell
+.\artifacts\mailmcp\mailmcp.exe account allow work draft
+```
+
+Start a new Claude Code session afterwards. `account deny work draft` takes a permission away, also from sessions that are running.
+
+- **Attachments:** at most 25 MB per file. Programs and scripts are refused. Files get a name made by the program, and file types it does not know end in `.bin`.
+- **Drafts:** plain text, without attachments. Check recipients and text before sending. An email the assistant read may have misled it.
+
 To build a new version, first close the Claude Code sessions that use it, because Windows locks a running program.
 
 ### If the connection fails
@@ -48,7 +67,7 @@ To build a new version, first close the Claude Code sessions that use it, becaus
 ## What you should know first
 
 - **What the assistant reads is sent to the company behind it.**
-- **Emails can contain text that tries to mislead the assistant.** Read-only access limits the damage here, but the assistant can have other tools, such as web access, through which it could pass on what it read.
+- **Emails can contain text that tries to mislead the assistant.** The program cannot send, but drafts can contain wrong recipients or text, and the assistant can have other tools, such as web access, through which it could pass on what it read.
 - **Other programs running as you can read the saved password.** Windows encrypts it for your user, not for this program. Use an app password if your host offers one.
 
 More in the [threat model](docs/architecture/threat-model.md).

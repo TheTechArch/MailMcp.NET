@@ -1,4 +1,5 @@
 using MailMcp.Accounts;
+using MailMcp.Mail;
 
 namespace MailMcp.Policy;
 
@@ -28,7 +29,14 @@ public sealed class Gate(IVault vault, string? onlyAccount = null)
         var account = accounts.FirstOrDefault(a => a.Alias == alias) ?? throw Unknown(accounts);
         return account.Capabilities.HasFlag(capability)
             ? new Grant(account)
-            : throw new MailError("not_permitted", $"The account {account.Alias} does not allow this.");
+            : throw new MailError("not_permitted", $"The account {account.Alias} does not allow this. The user can allow it in a terminal with: mailmcp account allow {account.Alias} {capability.ToString().ToLowerInvariant()}");
+    }
+
+    /// <summary>Also refuses a reference from an account that was removed and added again.</summary>
+    public Grant Demand(MessageRef reference, Capability capability)
+    {
+        var grant = Demand(reference.Alias, capability);
+        return grant.Account.Tag == reference.Tag ? grant : throw MailError.Stale();
     }
 
     /// <summary>Only the command line asks for this, to test settings that are not saved yet.</summary>
