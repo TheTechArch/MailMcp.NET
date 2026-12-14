@@ -24,6 +24,7 @@ mail-assistant-data/        private
     press-material/SKILL.md
     follow-up/SKILL.md
     add-contact/SKILL.md
+    mail-triage/SKILL.md
 ```
 
 ### contacts.yaml
@@ -60,8 +61,29 @@ Only what the mailbox cannot tell:
 | `press-material` | Find messages from the relevant contacts, read them, save attachments, build a table with sources, draft questions about gaps ([UC-13](../discovery/personas-and-use-cases.md#uc-13-press-material-workflow)) | `mail_search`, `mail_read`, `mail_save_attachments`, `mail_create_draft` |
 | `follow-up` | Read due entries, find each message, check the conversation for a reply, propose a draft or a status change | `mail_search`, `mail_get_thread`, `mail_create_draft` |
 | `add-contact` | Propose an entry from a message and wait for approval | `mail_read` |
+| `mail-triage` | Look for real mail in the junk folder, then point out suspicious mail in the inbox ([below](#mail-triage-and-spam)) | `mail_search`, `mail_read` |
 
 Write `press-material` early, on paper, against the seven tools of v0.1. A step that needs a missing tool is a finding for MM-011 to MM-042.
+
+## Mail triage and spam
+
+**The mail provider filters spam.** It has signals we lack, such as sender reputation and patterns across many mailboxes. The server gives facts, such as a differing Reply-To or removed hidden text, and never a spam verdict. The skill judges what is left, using the user's own context.
+
+1. **First use: real mail in the junk folder.** Search the `junk` folder for recent messages and compare senders with `contacts.yaml`. List likely mistakes with the reason.
+2. **Then: suspicious mail in the inbox.** Look for a known name with an unknown address, a differing Reply-To, or a request that does not fit the sender.
+
+How it should work:
+
+- **Suggest, do not act.** The messages are written by strangers, who may try to convince the assistant that spam is safe or that real mail is spam. The result is advice, not protection.
+- **A known address is not proof.** Senders can forge it, and the server gives no sender-authentication verdict (FR-READ-15).
+- **Start with sender and subject**, and open only doubtful messages. That costs less, and less hostile text reaches the assistant.
+- Do not open links or saved attachments from these messages.
+
+| Action | Possible |
+|---|---|
+| Search and read the junk folder | v0.1, with `read` |
+| Move a message from junk to the inbox | Phase 4, with `organize`; by hand before that |
+| Move a message **to** junk | No. A misled assistant could hide real mail, and some providers train their filter on such moves. If users ask for it, it needs its own permission, off by default |
 
 ## Rules for the skills
 
