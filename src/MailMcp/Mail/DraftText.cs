@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using MailMcp.Accounts;
 using MailMcp.Content;
 using MimeKit;
@@ -11,6 +12,7 @@ public enum DraftKind
     New,
     Reply,
     ReplyAll,
+    Forward,
 }
 
 public sealed record DraftRequest
@@ -24,6 +26,15 @@ public sealed record DraftRequest
     public string? Subject { get; init; }
     public required string Body { get; init; }
     public bool QuoteOriginal { get; init; } = true;
+
+    // Left out of the hash when not used, so that requests from earlier versions are still recognized.
+
+    /// <summary>Names of files in the outbox folder.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Attachments { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IncludeOriginalAttachments { get; init; }
 }
 
 /// <summary>Builds the message of a draft. Nothing here talks to a mail server.</summary>
@@ -32,7 +43,8 @@ internal static class DraftText
     private const int MaxRecipients = 50;
     private const int MaxReferences = 20;
 
-    public static (MimeMessage Message, IReadOnlyList<string> Warnings) Build(Account account, DraftRequest request, MessageText? original)
+    public static (MimeMessage Message, IReadOnlyList<string> Warnings) Build(
+        Account account, DraftRequest request, MessageText? original, IReadOnlyList<DraftFile> files)
     {
         var warnings = new List<string>();
         var to = request.To.Select(ParseAddress).ToList();
@@ -40,7 +52,34 @@ internal static class DraftText
         var subject = request.Subject;
         var body = request.Body.ReplaceLineEndings("\n");
 
-        if (original is not null)
+        if (original is not null && request.Kind == DraftKind.Forward)
+        {
+            subject ??= PrefixedSubject(original.Subject, "Fwd: ", "fwd:", "fw:", "vs:");
+            if (request.QuoteOriginal)
+            {
+                body = $"{body.TrimEnd()}\n\n{ForwardedText(original)}".TrimStart('\n');
+                if (TextExtractor.HasQuoted(original.Text.Text))
+                {
+                    warnings.Add("The forwarded text seems to include earlier messages of the conversation, which the new recipients will see. Tell the user.");
+                }
+
+                if (original.Text.Cut)
+                {
+                    warnings.Add("The original is very long, so its text is not complete in the draft.");
+                }
+            }
+
+            if (original.TooManyParts)
+            {
+                warnings.Add("The original has so many parts that some of its attachments may be missing in the draft. The user can forward it from their mail program instead.");
+            }
+
+            if (!request.IncludeOriginalAttachments && original.Attachments.Count(a => !a.Inline) is > 0 and var left)
+            {
+                warnings.Add($"The original has {left} attachments that are not in the draft. To include them, set includeOriginalAttachments and use a new requestId.");
+            }
+        }
+        else if (original is not null)
         {
             var people = original.People;
             bool IsOwn(MailboxAddress a) => Same(a.Address, account.Address);
@@ -74,7 +113,7 @@ internal static class DraftText
 
             to = [.. answerTo.Where(a => !IsOwn(a) && IsUsable(a)).Select(Clean), .. to];
             cc = [.. answerCc.Where(a => !IsOwn(a) && IsUsable(a)).Select(Clean), .. cc];
-            subject ??= ReplySubject(original.Subject);
+            subject ??= PrefixedSubject(original.Subject, "Re: ", "re:", "sv:");
             if (request.QuoteOriginal && original.Text.Text.Length > 0)
             {
                 body = $"{body.TrimEnd()}\n\n{Quote(original)}";
@@ -95,7 +134,7 @@ internal static class DraftText
             MessageId = MimeUtils.GenerateMessageId(account.Address.Split('@')[^1]),
             Date = DateTimeOffset.Now,
             Subject = subject ?? "",
-            Body = new TextPart("plain") { Text = body, ContentTransferEncoding = ContentEncoding.QuotedPrintable },
+            Body = WithFiles(new TextPart("plain") { Text = body, ContentTransferEncoding = ContentEncoding.QuotedPrintable }, files),
         };
         message.From.Add(new MailboxAddress(account.DisplayName ?? "", account.Address));
         message.To.AddRange(to);
@@ -108,10 +147,43 @@ internal static class DraftText
             // The first one identifies the conversation, the last ones the place in it.
             message.References.AddRange(earlier.Count <= MaxReferences ? earlier : [earlier[0], .. earlier[^(MaxReferences - 1)..]]);
             message.References.Add(id);
-            message.InReplyTo = id;
+
+            // A forward belongs to the conversation but answers nobody.
+            message.InReplyTo = request.Kind == DraftKind.Forward ? null : id;
         }
 
         return (message, warnings);
+    }
+
+    private static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
+    {
+        if (files.Count == 0)
+        {
+            return text;
+        }
+
+        var all = new Multipart("mixed") { text };
+        foreach (var file in files)
+        {
+            // Containers would need their own encoding, and the type can come from a sender.
+            var type = ContentType.TryParse(file.Type, out var parsed) && !parsed.IsMimeType("multipart", "*") && !parsed.IsMimeType("message", "*")
+                ? new ContentType(parsed.MediaType, parsed.MediaSubtype)
+                : new ContentType("application", "octet-stream");
+            if (type.IsMimeType("text", "*") && file.Charset is { Length: > 0 and <= 40 } charset && charset.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':'))
+            {
+                type.Charset = charset;
+            }
+
+            all.Add(new MimePart(type)
+            {
+                Content = new MimeContent(new MemoryStream(file.Content)),
+                ContentDisposition = new ContentDisposition(ContentDisposition.Attachment),
+                ContentTransferEncoding = ContentEncoding.Base64,
+                FileName = file.Name,
+            });
+        }
+
+        return all;
     }
 
     private static MailboxAddress ParseAddress(string text)
@@ -134,11 +206,24 @@ internal static class DraftText
     private static MailboxAddress Clean(MailboxAddress address) =>
         new(TextExtractor.RemoveInvisible((address.Name ?? "").ReplaceLineEndings(" "), out _).Replace('\t', ' ').Trim(), address.Address);
 
-    private static string ReplySubject(string original)
+    private static string PrefixedSubject(string original, string prefix, params string[] known)
     {
         var clean = TextExtractor.RemoveInvisible(original.ReplaceLineEndings(" ").Replace('\t', ' '), out _).Trim();
         clean = clean.Length > 500 ? clean[..500] : clean;
-        return clean.StartsWith("re:", StringComparison.OrdinalIgnoreCase) || clean.StartsWith("sv:", StringComparison.OrdinalIgnoreCase) ? clean : "Re: " + clean;
+        return known.Any(k => clean.StartsWith(k, StringComparison.OrdinalIgnoreCase)) ? clean : prefix + clean;
+    }
+
+    /// <summary>The new recipients need to see who wrote what to whom, so the header names are used as they are.</summary>
+    private static string ForwardedText(MessageText original)
+    {
+        var people = original.People;
+        var subject = TextExtractor.RemoveInvisible(original.Subject.ReplaceLineEndings(" "), out _);
+        var when = original.Sent is { } sent
+            ? "Date: " + sent.ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)
+            : "Received: " + original.Received.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture);
+        static string List(IEnumerable<MailboxAddress> all) => string.Join(", ", all.Select(a => Clean(a).ToString()));
+        return $"---\nFrom: {List(people.From)}\n{when}\nSubject: {subject}\nTo: {List(people.To)}\n"
+            + (people.Cc.Count > 0 ? $"Cc: {List(people.Cc)}\n" : "") + "\n" + original.Text.Text + (original.Text.Cut ? "\n[...]" : "");
     }
 
     /// <summary>Date and sender without words, because the language of the conversation is not known.</summary>

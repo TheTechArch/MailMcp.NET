@@ -3,11 +3,12 @@ using MailMcp.Accounts;
 
 namespace MailMcp.Policy;
 
-/// <summary>A draft we saved or were about to save. Holds no addresses, subject or text, only a hash of the request.</summary>
+/// <summary>A draft we saved or were about to save. Holds no addresses, names, subject or text, only a hash of the request.</summary>
 /// <param name="Saved">False from just before saving until the mail server has confirmed it.</param>
+/// <param name="Warnings">Our own sentences, so that a repeated call can give them again. Missing in older entries.</param>
 public sealed record JournalEntry(
     string AccountTag, string RequestId, string RequestHash, string DraftId, string MessageId, string Folder,
-    DateTimeOffset Created, bool Saved, string? Ref);
+    DateTimeOffset Created, bool Saved, string? Ref, IReadOnlyList<string>? Warnings = null, int FileCount = 0);
 
 /// <summary>
 /// Remembers drafts across calls, processes and restarts, so repeating a request never gives a second one

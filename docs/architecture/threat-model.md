@@ -114,7 +114,7 @@ These remain after all controls. State them in the README in plain words.
 7. **An approval reported by a client may not come from a person.**
 8. **The local audit log can be edited** by the same user. It helps understanding; it is not evidence.
 9. **A repository can run programs as you** if your AI client loads its MCP configuration. Claude Code documents that it does so without asking in `-p`, SDK and cloud sessions. Such a program can read the credential store or start this server with the permissions you granted. Storing settings with the password does not prevent this. Do not run agents unattended in repositories you do not trust.
-10. **An agent that can write files controls the outbox folder.** It can place any file there and attach it to a draft.
+10. **An agent that can write files controls the outbox folder.** It can place any file there and attach it to a draft. The folder is recognized by its real path, so swapping in another drive with the same letter and folder name is not noticed.
 11. **Accounts used in one conversation are not separated from each other.** The assistant can carry text from one to another, through a search or a draft. For accounts that must stay apart, configure a separate server with `--account` for each, and use them in different conversations.
 12. **A few mail servers act on saved messages.** A server rule, or a special folder as in Courier, could forward a saved draft.
 

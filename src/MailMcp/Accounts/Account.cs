@@ -10,6 +10,7 @@ public enum Capability
     Read = 1,
     Download = 2,
     Draft = 4,
+    Attach = 8,
 }
 
 /// <summary>Both modes are encrypted. There is deliberately no plaintext or "automatic" choice (SEC-07).</summary>
@@ -47,6 +48,9 @@ public sealed partial record Account
 
     /// <summary>Confirmed by the user, because some servers act on messages saved in certain folders.</summary>
     public string? DraftsFolder { get; init; }
+
+    /// <summary>Only files directly in here can be attached to drafts. The real path, after all links.</summary>
+    public string? OutboxFolder { get; init; }
 
     public static bool IsValidAlias(string? value) => value is not null && AliasPattern().IsMatch(value);
 

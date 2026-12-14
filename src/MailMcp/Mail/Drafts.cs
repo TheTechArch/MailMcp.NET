@@ -10,7 +10,7 @@ using MimeKit;
 namespace MailMcp.Mail;
 
 /// <param name="Message">Null when the request was repeated, because the journal keeps no content.</param>
-public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessage? Message, IReadOnlyList<string> Warnings);
+public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessage? Message, IReadOnlyList<DraftFile> Files);
 
 /// <summary>
 /// Saves drafts in the folder the user confirmed. There is no code for sending, and none for changing or deleting an
@@ -20,12 +20,30 @@ public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessag
 /// A request is saved at most once. When the outcome is uncertain, a repeated call only looks for the draft. It never
 /// saves again, because the user may have moved or sent the first one.
 /// </remarks>
-public sealed class Drafts(Gate gate, Connections connections, Reader reader, Journal journal)
+public sealed class Drafts(Gate gate, Connections connections, Reader reader, Attachments attachments, Journal journal)
 {
     private static readonly FetchRequest IdFields =
         new(MessageSummaryItems.UniqueId | MessageSummaryItems.Flags, [HeaderId.MessageId]);
 
     public async Task<DraftOutcome> CreateAsync(DraftRequest request, CancellationToken ct)
+    {
+        if (request.Attachments is not { Count: > 0 } && !request.IncludeOriginalAttachments)
+        {
+            return await CreateOneAsync(request, ct);
+        }
+
+        await attachments.DraftWithFiles.WaitAsync(ct);
+        try
+        {
+            return await CreateOneAsync(request, ct);
+        }
+        finally
+        {
+            attachments.DraftWithFiles.Release();
+        }
+    }
+
+    private async Task<DraftOutcome> CreateOneAsync(DraftRequest request, CancellationToken ct)
     {
         var grant = request.Ref is { } reference
             ? gate.Demand(reference, Capability.Draft)
@@ -46,11 +64,39 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
             throw NoDraftsFolder(null);
         }
 
+        // Files on this computer need their own permission (SEC-12). They are read first, as that costs no traffic.
+        var attach = request.Attachments is { Count: > 0 } ? gate.Demand(account.Alias, Capability.Attach) : null;
+        List<DraftFile> files = attach is null ? [] : [.. Outbox.Read(attach.Account, gate.AllAccounts(), request.Attachments!, ct)];
+
         // Answering puts text from the original in the draft, so it needs permission to read as well.
-        var original = request.Ref is { } answered
-            ? await reader.ReadAsync(answered, gate.Demand(answered, Capability.Read), includeQuoted: false, ct)
+        var read = request.Ref is { } answered ? gate.Demand(answered, Capability.Read) : null;
+        var original = read is not null
+            ? await reader.ReadAsync(request.Ref!, read, includeQuoted: request.Kind == DraftKind.Forward, ct)
             : null;
-        var (message, warnings) = DraftText.Build(account, request, original);
+        var leftOut = new List<string>();
+        if (request.IncludeOriginalAttachments && read is not null)
+        {
+            var (originals, programs, embedded) = await attachments.FetchAsync(
+                request.Ref!, read, Outbox.MaxFiles - files.Count, Outbox.MaxBytes - files.Sum(f => (long)f.Content.Length), ct);
+            files.AddRange(originals);
+            if (originals.Count == 0 && !request.QuoteOriginal)
+            {
+                throw MailError.InvalidArgument("The email has no attachments that can be forwarded, so without its text there is nothing to forward. Programs and embedded images are left out.");
+            }
+
+            if (programs > 0)
+            {
+                leftOut.Add($"{programs} attachments of the original are programs or scripts and were left out. Tell the user.");
+            }
+
+            if (embedded > 0)
+            {
+                leftOut.Add($"{embedded} images embedded in the text of the original were left out.");
+            }
+        }
+
+        var (message, built) = DraftText.Build(account, request, original, files);
+        IReadOnlyList<string> warnings = [.. built, .. leftOut];
 
         var appending = false;
         try
@@ -67,9 +113,15 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                     throw NoDraftsFolder(e);
                 }
 
+                // The user may have withdrawn a permission while the original was read. Nothing is awaited from here
+                // until the upload begins.
+                grant.Recheck();
+                attach?.Recheck();
+                read?.Recheck();
                 var entry = new JournalEntry(
                     account.Tag, request.RequestId, hash, "d-" + RandomNumberGenerator.GetString("abcdefghijkmnpqrstuvwxyz23456789", 10),
-                    message.MessageId!, account.DraftsFolder, DateTimeOffset.UtcNow, Saved: false, Ref: null);
+                    message.MessageId!, account.DraftsFolder, DateTimeOffset.UtcNow, Saved: false, Ref: null,
+                    warnings.Count > 0 ? warnings : null, files.Count);
                 if (!journal.TryAdd(entry))
                 {
                     // Another call was faster, or the connection was lost and this runs a second time.
@@ -89,7 +141,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                 {
                     appending = false;
                     journal.Remove(entry);
-                    throw new MailError("draft_refused", "The mail server did not accept the draft. The mailbox may be full.", e);
+                    throw new MailError("draft_refused", "The mail server did not accept the draft. The mailbox may be full, or the attachments may be too large for it.", e);
                 }
 
                 entry = entry with { Saved = true, Ref = uid is { } reported ? RefFor(account, entry, reported) : null };
@@ -99,8 +151,8 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                     entry = await TryAddRefAsync(client, account, entry, token);
                 }
 
-                return new DraftOutcome(entry, account.Alias, message, warnings);
-            }, ct);
+                return new DraftOutcome(entry, account.Alias, message, files);
+            }, ct, files: files.Count > 0);
         }
         catch (Exception e) when (appending && e is MailError { Code: not "unknown_outcome" } or OperationCanceledException && appending)
         {

@@ -5,10 +5,10 @@ Preliminary contracts. Token figures are **estimates** (about 4 characters per t
 **Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search`, `mail_read`, `mail_save_attachments` and `mail_create_draft`. Not yet built in them:
 - Snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning.
 - `mail_save_attachments`: `detectedType` and progress reports. At most 30 files per call; `remaining` gives a `skip` value per message for the next call. Additional error: `incomplete`. Unknown file types are saved as `.bin`, and a per-account setting for refused types does not exist.
-- `mail_create_draft`: `forward`, attachments from the outbox folder, and `from`. Added: `quoteOriginal`, on by default. Recipients given for a reply are added to the original ones. A repeated call returns no recipients, because the journal holds none. Recipients are returned as separate `address` and `name`, and the address is never shortened. After `unknown_outcome`, a repeated call only looks for the draft and never saves it again. Additional errors: `draft_refused`, `journal_unusable`.
+- `mail_create_draft`: `from`. Attaching needs the separate capability `attach`, and `mail_list_accounts` shows the folder as `attachFrom`. `includeOriginalAttachments` is only for `forward`, needs no capability for files, and leaves out programs and embedded images with a warning. A forward sets `References` but not `In-Reply-To`. At most 20 files and 25 MB together, from both sources. Drafts with files are made one at a time. Forwarded files get their type from the checked file name, not from the sender. Calls that move files may take 4 minutes. Additional errors for files: `outbox_unusable`, `attachment_unreadable`, `too_large`, `incomplete`. Added: `quoteOriginal`, on by default. Recipients given for a reply are added to the original ones. A repeated call returns no recipients or file names, because the journal holds none, but it gives `attachmentCount` and the same warnings again. Recipients are returned as separate `address` and `name`, and the address is never shortened. After `unknown_outcome`, a repeated call only looks for the draft and never saves it again. Additional errors: `draft_refused`, `journal_unusable`.
 - All networked tools: additional error `server_refused`.
 
-Calls for one account share one connection, and saving attachments uses a second one.
+Calls for one account share one connection, and moving attachments uses a second one.
 
 ## Overview
 

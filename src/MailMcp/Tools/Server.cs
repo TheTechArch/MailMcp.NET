@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.Json;
 using MailMcp.Accounts;
 using MailMcp.Mail;
 using MailMcp.Policy;
@@ -16,9 +17,6 @@ internal static class Server
 
     private const string DraftInstructions = " It can save drafts, which the user checks and sends in their mail program.";
 
-    /// <summary>Saving one large file may take longer than other calls. No new file is started after 20 seconds.</summary>
-    private static readonly TimeSpan FileLimit = TimeSpan.FromMinutes(4);
-
     public static async Task RunAsync(ITransport transport, Gate gate, Connections connections, Journal journal, TextWriter log, CancellationToken ct)
     {
         var tools = new MailTools(gate, connections, journal);
@@ -32,11 +30,11 @@ internal static class Server
             ToolCollection = [],
         };
 
-        void Add(string name, Delegate method, bool openWorld = true, bool readOnly = true, TimeSpan? limit = null) => options.ToolCollection.Add(new GuardedTool(
+        void Add(string name, Delegate method, bool openWorld = true, bool readOnly = true, Func<CallToolRequestParams?, bool>? movesFiles = null) => options.ToolCollection.Add(new GuardedTool(
             McpServerTool.Create(method, new McpServerToolCreateOptions
             {
                 Name = name, ReadOnly = readOnly, Destructive = false, Idempotent = true, OpenWorld = openWorld,
-            }), log, limit));
+            }), log, movesFiles));
 
         Add("mail_list_accounts", tools.ListAccounts, openWorld: false);
         if (Anyone(Capability.Read))
@@ -48,17 +46,24 @@ internal static class Server
 
         if (Anyone(Capability.Download))
         {
-            Add("mail_save_attachments", tools.SaveAttachments, readOnly: false, limit: FileLimit);
+            Add("mail_save_attachments", tools.SaveAttachments, readOnly: false, movesFiles: _ => true);
         }
 
         if (Anyone(Capability.Draft))
         {
-            Add("mail_create_draft", tools.CreateDraft, readOnly: false);
+            Add("mail_create_draft", tools.CreateDraft, readOnly: false,
+                movesFiles: DraftHasFiles);
         }
 
         await using var server = McpServer.Create(transport, options);
         await server.RunAsync(ct);
     }
+
+    /// <summary>By value, because some clients send every argument, also empty ones.</summary>
+    private static bool DraftHasFiles(CallToolRequestParams? call) =>
+        call?.Arguments is { } given
+        && ((given.TryGetValue("attachments", out var names) && names is { ValueKind: JsonValueKind.Array } && names.GetArrayLength() > 0)
+            || (given.TryGetValue("includeOriginalAttachments", out var include) && include.ValueKind == JsonValueKind.True));
 
     public static string Version =>
         typeof(Server).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0";
@@ -68,18 +73,21 @@ internal static class Server
 /// What every tool needs: known arguments only, a time limit, fixed error texts, and one log line without mail content
 /// (SEC-14, SEC-24).
 /// </summary>
-internal sealed class GuardedTool(McpServerTool inner, TextWriter log, TimeSpan? limit = null) : DelegatingMcpServerTool(inner)
+internal sealed class GuardedTool(McpServerTool inner, TextWriter log, Func<CallToolRequestParams?, bool>? movesFiles = null) : DelegatingMcpServerTool(inner)
 {
     internal static readonly TimeSpan DefaultLimit = TimeSpan.FromSeconds(25);
 
     internal static TimeSpan Limit { get; set; } = DefaultLimit;
+
+    /// <summary>One large file may take longer than other calls. Saving starts no new file after 20 seconds.</summary>
+    private static readonly TimeSpan FileLimit = TimeSpan.FromMinutes(4);
 
     public override async ValueTask<CallToolResult> InvokeAsync(RequestContext<CallToolRequestParams> request, CancellationToken cancellationToken = default)
     {
         var watch = Stopwatch.StartNew();
         var code = "ok";
         using var limited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limited.CancelAfter(limit ?? Limit);
+        limited.CancelAfter(movesFiles?.Invoke(request.Params) == true ? FileLimit : Limit);
         try
         {
             RefuseUnknownArguments(request.Params);

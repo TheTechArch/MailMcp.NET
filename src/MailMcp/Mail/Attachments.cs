@@ -22,6 +22,9 @@ public sealed record SaveOutcome(
 public sealed class Attachments(Gate gate, Connections connections)
 {
     internal const int MaxFiles = 30;
+    /// <summary>One at a time, because the files of a draft are held in memory until it is saved.</summary>
+    internal SemaphoreSlim DraftWithFiles { get; } = new(1);
+
     private const long MaxCallBytes = 100 * 1024 * 1024;
     private const int ChunkBytes = 1024 * 1024;
 
@@ -117,31 +120,110 @@ public sealed class Attachments(Gate gate, Connections connections)
             // A repeated attempt after a lost connection starts with a new file.
             await using var file = DownloadFile.Create(grant.Account.DownloadFolder);
             var folder = (await Folders.OpenMessageAsync(client, reference, Structure, token)).Folder;
-            var uid = new UniqueId(reference.UidValidity, reference.Uid);
-            var decoder = DecoderFor(part.ContentTransferEncoding);
-            for (var offset = 0L; ;)
-            {
-                using var chunk = new MemoryStream();
-                await using (var stream = await folder.GetStreamAsync(uid, Parts.Section(part), offset, ChunkBytes, token))
-                {
-                    await stream.CopyToAsync(chunk, token);
-                }
-
-                var length = (int)chunk.Length;
-                var output = new byte[decoder.EstimateOutputLength(length)];
-                file.Write(output.AsSpan(0, decoder.Decode(chunk.GetBuffer(), 0, length, output)));
-                offset += length;
-                if (length == 0 && offset < part.Octets)
-                {
-                    throw new MailError("incomplete", "The mail server delivered only a part of the attachment, so it was not saved. Try again, or save it from the mail program.");
-                }
-
-                if (length == 0 || (length < ChunkBytes && offset >= part.Octets))
-                {
-                    return file.Finish(name, extension);
-                }
-            }
+            await CopyPartAsync(folder, new UniqueId(reference.UidValidity, reference.Uid), part, data => file.Write(data.Span), token);
+            return file.Finish(name, extension);
         }, ct, files: true);
+    }
+
+    private static async Task CopyPartAsync(
+        IMailFolder folder, UniqueId uid, BodyPartBasic part, Action<ReadOnlyMemory<byte>> write, CancellationToken ct)
+    {
+        var decoder = DecoderFor(part.ContentTransferEncoding);
+        for (var offset = 0L; ;)
+        {
+            using var chunk = new MemoryStream();
+            await using (var stream = await folder.GetStreamAsync(uid, Parts.Section(part), offset, ChunkBytes, ct))
+            {
+                await stream.CopyToAsync(chunk, ct);
+            }
+
+            var length = (int)chunk.Length;
+            var output = new byte[decoder.EstimateOutputLength(length)];
+            write(output.AsMemory(0, decoder.Decode(chunk.GetBuffer(), 0, length, output)));
+            offset += length;
+            if (length == 0 && offset < part.Octets)
+            {
+                throw new MailError("incomplete", "The mail server delivered only a part of an attachment, so it was not used. Try again, or use the mail program.");
+            }
+
+            if (length == 0 || (length < ChunkBytes && offset >= part.Octets))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fetches the attachments of an email that is being forwarded. They go from the mailbox to a draft in the same
+    /// mailbox and never to the disk.
+    /// </summary>
+    /// <param name="count">How many files the draft has room for.</param>
+    /// <param name="room">How many bytes the draft has room for.</param>
+    /// <returns>The files, and how many programs and embedded images were left out.</returns>
+    public Task<(IReadOnlyList<DraftFile> Files, int Programs, int Embedded)> FetchAsync(
+        MessageRef reference, Grant grant, int count, long room, CancellationToken ct) =>
+        connections.RunAsync(grant, async (client, token) =>
+        {
+            var (folder, summary) = await Folders.OpenMessageAsync(client, reference, Structure, token);
+            var all = Parts.Attachments(summary).ToList();
+            var wanted = all.Where(a => !a.Inline).ToList();
+
+            // Programs are left out first, so that they do not use up the room.
+            var usable = wanted.Select(a => (Attachment: a, Extension: Extension(a))).Where(a => a.Extension is not null).ToList();
+            if (usable.Count > count)
+            {
+                throw new MailError("too_large", $"A draft can have at most {Outbox.MaxFiles} files. Leave some out, or ask the user to forward the email from their mail program.");
+            }
+
+            if (usable.Sum(a => a.Attachment.Size) > room * 11 / 10)
+            {
+                throw Outbox.TooLarge();
+            }
+
+            var files = new List<DraftFile>();
+            var left = room;
+            foreach (var (attachment, extension) in usable)
+            {
+                using var content = new MemoryStream();
+                var part = summary.BodyParts.First(p => Parts.Number(p) == attachment.Part);
+                await CopyPartAsync(folder, new UniqueId(reference.UidValidity, reference.Uid), part, data =>
+                {
+                    if (content.Length + data.Length > left)
+                    {
+                        throw Outbox.TooLarge();
+                    }
+
+                    content.Write(data.Span);
+                }, token);
+
+                var bytes = content.ToArray();
+                if (bytes.AsSpan().StartsWith("MZ"u8))
+                {
+                    continue;
+                }
+
+                left -= bytes.Length;
+
+                // The type follows from the checked extension. The sender's own could call a document a script.
+                files.Add(new DraftFile(
+                    FileNames.ForRecipient(attachment.Name) ?? $"attachment-{attachment.Part}.{extension}",
+                    MimeTypes.GetMimeType("x." + extension), bytes, FromOriginal: true, part.ContentType.Charset));
+            }
+
+            return ((IReadOnlyList<DraftFile>)files, wanted.Count - files.Count, all.Count - wanted.Count);
+        }, ct, files: true);
+
+    /// <summary>Null for programs and scripts.</summary>
+    private static string? Extension(AttachmentInfo attachment)
+    {
+        try
+        {
+            return FileNames.SafeExtension(attachment.Name, attachment.Type);
+        }
+        catch (MailError)
+        {
+            return null;
+        }
     }
 
     private static IMimeDecoder DecoderFor(string? transferEncoding)

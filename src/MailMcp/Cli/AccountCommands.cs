@@ -72,6 +72,11 @@ internal sealed class AccountCommands(IVault vault)
             {
                 Console.WriteLine($"    drafts are saved in the mail folder {a.DraftsFolder}");
             }
+
+            if (a.Capabilities.HasFlag(Capability.Attach))
+            {
+                Console.WriteLine($"    files can be attached from {a.OutboxFolder}");
+            }
         }
 
         return 0;
@@ -101,11 +106,13 @@ internal sealed class AccountCommands(IVault vault)
 
         // Otherwise an assistant that can run commands could give itself permissions.
         RequireTerminal();
-        var account = vault.Load().Accounts.FirstOrDefault(a => a.Alias == alias) ?? throw NoSuchAccount();
+        var all = vault.Load().Accounts;
+        var account = all.FirstOrDefault(a => a.Alias == alias) ?? throw NoSuchAccount();
         var changed = capability switch
         {
-            Capability.Download => AskDownloadFolder(account),
+            Capability.Download => AskDownloadFolder(account, all),
             Capability.Draft => await AskDraftsAsync(account, ct),
+            Capability.Attach => AskOutboxFolder(account, all),
             _ => account,
         };
         if (changed is null)
@@ -114,12 +121,26 @@ internal sealed class AccountCommands(IVault vault)
         }
 
         vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
-            ? [.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)]
+            ? CheckedTogether([.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)], account.Tag, capability)
             : throw NoSuchAccount());
         Console.WriteLine();
         Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
         Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
         return 0;
+    }
+
+    /// <summary>Checked again when saving, because the questions take time and another window may have been faster.</summary>
+    internal static IReadOnlyList<Account> CheckedTogether(IReadOnlyList<Account> accounts, string tag, Capability capability)
+    {
+        var withOutbox = accounts.Where(a => a.OutboxFolder is not null && (capability == Capability.Download || (capability == Capability.Attach && a.Tag == tag)));
+        if (withOutbox.Any(a => Outbox.OverlapProblem(a.OutboxFolder!, a, accounts) is not null))
+        {
+            throw new MailError("invalid_argument", "The folder was taken by another account meanwhile. Nothing was saved. Try again with another folder.");
+        }
+
+        return capability == Capability.Attach && !accounts.First(a => a.Tag == tag).Capabilities.HasFlag(Capability.Draft)
+            ? throw new MailError("invalid_argument", "Drafts are no longer allowed for this account. Allow those first.")
+            : accounts;
     }
 
     /// <summary>Takes only what was asked about, because another command may have changed the rest meanwhile.</summary>
@@ -130,6 +151,7 @@ internal sealed class AccountCommands(IVault vault)
         {
             Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
             Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
+            Capability.Attach => allowed with { OutboxFolder = answered.OutboxFolder },
             _ => allowed,
         };
     }
@@ -138,13 +160,20 @@ internal sealed class AccountCommands(IVault vault)
     {
         var capability = ParseCapability(what);
         vault.Update(accounts => accounts.Any(a => a.Alias == alias)
-            ? [.. accounts.Select(a => a.Alias == alias ? a with { Capabilities = a.Capabilities & ~capability } : a)]
+            ? [.. accounts.Select(a => a.Alias == alias ? Without(a, capability) : a)]
             : throw NoSuchAccount());
         Console.WriteLine($"'{alias}' no longer allows {what}. This also applies to sessions that are already running.");
         return 0;
     }
 
-    private static Account AskDownloadFolder(Account account)
+    /// <summary>The folder for files to attach is forgotten, so that another account can use it.</summary>
+    internal static Account Without(Account account, Capability capability) => account with
+    {
+        Capabilities = account.Capabilities & ~capability,
+        OutboxFolder = capability == Capability.Attach ? null : account.OutboxFolder,
+    };
+
+    private static Account AskDownloadFolder(Account account, IReadOnlyList<Account> all)
     {
         Console.WriteLine("The AI may then save attachments on this computer, in one folder that you choose.");
         Console.WriteLine("Files come from whoever wrote to you. Programs and scripts are refused, but open files with the usual care.");
@@ -153,8 +182,57 @@ internal sealed class AccountCommands(IVault vault)
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "mailmcp", account.Alias);
         Console.WriteLine("Press Enter to use the suggested folder, or type another one.");
         var folder = Ask("Folder for attachments", suggestion, v =>
-            v != suggestion && PathProblem(v) is null && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : FolderProblem(v));
+            v != suggestion && PathProblem(v) is null && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder."
+            : PathProblem(v) is null && all.Any(a => a.OutboxFolder is { } o && Outbox.Overlap(v, o)) ? "That folder is used for files to attach. Choose another one." : FolderProblem(v));
         return account with { DownloadFolder = Path.GetFullPath(folder) };
+    }
+
+    private static Account? AskOutboxFolder(Account account, IReadOnlyList<Account> all)
+    {
+        if (!account.Capabilities.HasFlag(Capability.Draft))
+        {
+            Console.WriteLine($"Files are attached to drafts, so allow those first: mailmcp account allow {account.Alias} draft");
+            return null;
+        }
+
+        Console.WriteLine("The AI may then attach files to drafts, but only files that are directly in one folder that you choose.");
+        Console.WriteLine("Use a folder for this only, and put in just what you want to send. A draft with a file is uploaded to your mail host.");
+        Console.WriteLine();
+        var suggestion = account.OutboxFolder
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "mailmcp-outbox", account.Alias);
+        Console.WriteLine("Press Enter to use the suggested folder, or type another one.");
+        string? real = null;
+        Ask("Folder for files to attach", suggestion, v => PathProblem(v) ?? Outbox.OverlapProblem(v, account, all)
+            ?? (v != suggestion && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : OutboxProblem(v, out real)));
+        return account with { OutboxFolder = real };
+    }
+
+    /// <param name="real">Found before the question, so that what is saved is what the user was asked about.</param>
+    private static string? OutboxProblem(string folder, out string? real)
+    {
+        real = null;
+        try
+        {
+            Directory.CreateDirectory(folder);
+            real = Outbox.RealPath(folder);
+            if (real is null)
+            {
+                return "That folder is not on this computer. Choose another one.";
+            }
+
+            if (real != Path.GetFullPath(folder).TrimEnd('\\'))
+            {
+                Console.WriteLine($"  The folder is really at {real}");
+            }
+
+            var count = Directory.EnumerateFiles(real).Count();
+            return count > 0 && Ask($"  There are already {count} files in this folder, and the AI could attach them.{Environment.NewLine}  Use it? (y/n)", null, v => v is "y" or "n" ? null : "Type y or n.") == "n"
+                    ? "Then give another folder." : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return "That folder cannot be created or opened. Choose another one.";
+        }
     }
 
     /// <summary>Without this, a command pasted by mistake became the name of a new folder.</summary>
@@ -163,7 +241,9 @@ internal sealed class AccountCommands(IVault vault)
 
     internal static string? PathProblem(string folder)
     {
-        if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal))
+        // Made full first, because //server/share is a network folder too. This touches no disk and no network.
+        if (!Path.IsPathFullyQualified(folder) || Path.GetFullPath(folder).StartsWith(@"\\", StringComparison.Ordinal)
+            || new DriveInfo(folder[..1]).DriveType == DriveType.Network)
         {
             return @"Give a full path on this computer, such as C:\Users\you\Downloads\mailmcp.";
         }
@@ -225,7 +305,8 @@ internal sealed class AccountCommands(IVault vault)
         "read" => Capability.Read,
         "download" => Capability.Download,
         "draft" => Capability.Draft,
-        _ => throw MailError.InvalidArgument("The permission must be read, download or draft."),
+        "attach" => Capability.Attach,
+        _ => throw MailError.InvalidArgument("The permission must be read, download, draft or attach."),
     };
 
     private static void RequireTerminal()

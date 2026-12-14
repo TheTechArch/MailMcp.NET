@@ -47,6 +47,9 @@ public sealed class Gate(IVault vault, string? onlyAccount = null)
     public IReadOnlyList<Account> Accounts() =>
         [.. vault.Load().Accounts.Where(a => onlyAccount is null || a.Alias == onlyAccount)];
 
+    /// <summary>Also those this process may not use, because no two may share certain folders.</summary>
+    internal IReadOnlyList<Account> AllAccounts() => vault.Load().Accounts;
+
     public Grant Demand(string? alias, Capability capability)
     {
         var accounts = Accounts();
