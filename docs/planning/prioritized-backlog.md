@@ -11,7 +11,7 @@ Order within a phase is the suggested order of work. No GitHub issues have been 
 |---|---|---|---|---|---|
 | MM-014 | **Owner:** ask Adjutant whether it would accept a read permission that excludes delete and move | S | - | - | Answer, or two weeks without one, recorded as input to D-02 |
 | MM-001 | **Owner:** decisions D-01 to D-06; check name for domains and trademarks | S | MM-013, MM-014 | - | Decisions recorded, repository and package name fixed |
-| MM-013 | **Owner:** short conversations with 5 to 10 possible users about providers, drafts and permissions | M | - | - | Findings change or confirm A-01, A-02 and A-05 before D-02 is decided |
+| MM-013 | **Owner:** short conversations with 5 to 10 possible users about providers, drafts and permissions ([guide](../discovery/interview-guide.md)) | M | - | - | Findings change or confirm A-01, A-02 and A-05 before D-02 is decided |
 | MM-002 | Solution, analyzers, central versions, lock files, build and test on three systems, `AGENTS.md`, document check | M | MM-001 | NFR-MAINT-01, NFR-TEST-01 | Empty program builds and is tested on three systems |
 | MM-012 | Protection: separate GitHub identity for agents without rights to merge, tag or release; rulesets; code owners; CodeQL, audit, secret scanning | S | MM-002 | SEC-22 | An agent's attempt to merge or tag is refused |
 | MM-003 | **Spike:** credential stores on Windows, macOS and Linux, including an upgrade, the shared `dotnet` host, interrupted and simultaneous writes, changed `HOME` and session bus, putting back an older vault, cost of checking for changes before each call | M | MM-002 | SEC-03, SEC-04, SEC-06 | Short report; ADR-0008 confirmed or changed |

@@ -1,6 +1,6 @@
 # MailMcp.NET documentation
 
-Status: **discovery complete, awaiting approval** (2026-12-14). No application code exists yet. Everything here is a proposal until the owner approves it in the [decision register](planning/decision-register.md).
+Status: **building a read-only pilot** (2026-12-14). What the owner has approved is in the [decision register](planning/decision-register.md); everything else here is still a proposal.
 
 `MailMcp.NET` and the command `mailmcp` are **working names**. Both collide with existing products ([D-01](planning/decision-register.md)).
 
@@ -48,6 +48,7 @@ Each subject has one home. Other documents link to it.
 | Competitors, gaps, name check | [market-analysis](discovery/market-analysis.md) |
 | Personas and use cases (`UC`) | [personas-and-use-cases](discovery/personas-and-use-cases.md) |
 | Assumptions (`A`) and open questions (`Q`) | [assumptions-and-open-questions](discovery/assumptions-and-open-questions.md) |
+| Questions for possible users | [interview-guide](discovery/interview-guide.md) |
 | What the independent reviews changed | [review-summary](discovery/review-summary.md) |
 | Evidence and sources (`R1`-`R6`) | [research-sources](discovery/research-sources.md) |
 | What the product does (`FR`) | [functional-requirements](requirements/functional-requirements.md) |
