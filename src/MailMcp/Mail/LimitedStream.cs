@@ -6,7 +6,7 @@ namespace MailMcp.Mail;
 /// </summary>
 internal sealed class LimitedStream(Stream inner) : Stream
 {
-    public const long Limit = 32 * 1024 * 1024;
+    public const long Limit = 12 * 1024 * 1024;
 
     /// <summary>Enough for an attachment of 25 MB in its transfer encoding.</summary>
     public const long FileLimit = 48 * 1024 * 1024;

@@ -147,22 +147,13 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             try
             {
                 var message = await _reader.ReadAsync(reference, grant, includeQuoted, ct);
-                var length = maxChars;
-                var item = Full(message, offset, length, headers);
-                while (!budget.Fits(item))
+                var item = Sizes(maxChars).Select(size => Full(message, offset, size.Length, headers, size.Shrink))
+                    .Take(items.Count == 0 ? int.MaxValue : 1).FirstOrDefault(budget.Fits);
+                if (item is null)
                 {
-                    if (items.Count > 0 || length < 100)
-                    {
-                        notReturned.Add(reference.ToString());
-                        item = null;
-                        break;
-                    }
-
-                    length = length * 3 / 4;
-                    item = Full(message, offset, length, headers);
+                    notReturned.Add(reference.ToString());
                 }
-
-                if (item is not null)
+                else
                 {
                     items.Add(item);
                 }
@@ -192,39 +183,43 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         [Description("1 to 10 refs, copied exactly from a search")] string[] refs,
         [Description("Only these part numbers, from mail_read. One ref only")] string[]? parts = null,
         [Description("Also save embedded images, such as logos")] bool includeInline = false,
+        [Description("To continue: the skip value from remaining, with the same other arguments. One ref only")] int skip = 0,
         CancellationToken ct = default)
     {
-        if (refs is not { Length: >= 1 and <= MaxRefs } || parts is { Length: 0 or > Attachments.MaxFiles } || (parts is not null && refs.Length > 1))
+        if (refs is not { Length: >= 1 and <= MaxRefs } || parts is { Length: 0 or > Attachments.MaxFiles } || ((parts is not null || skip != 0) && refs.Length > 1) || skip < 0)
         {
-            throw MailError.InvalidArgument($"Give 1 to {MaxRefs} refs, and parts only together with exactly one ref.");
+            throw MailError.InvalidArgument($"Give 1 to {MaxRefs} refs, and parts or skip only together with exactly one ref.");
         }
 
-        var outcome = await _attachments.SaveAsync([.. refs.Distinct().Select(MessageRef.Parse)], parts, includeInline, ct);
+        var outcome = await _attachments.SaveAsync([.. refs.Distinct().Select(MessageRef.Parse)], parts, includeInline, skip, ct);
         if (outcome is { Saved.Count: 0, Remaining.Count: 0, Failures: [var only] })
         {
             throw new MailError(only.Code, only.NextStep);
         }
 
-        return Answer.Json(new
-        {
-            items = outcome.Saved.Select(s => new
-            {
-                @ref = s.Ref.ToString(),
-                part = s.Attachment.Part,
-                path = s.File.Path,
-                size = s.File.Size,
-                sha256 = s.File.Sha256,
-                alreadySaved = s.File.Existing ? true : (bool?)null,
-                untrusted = new { name = Line(s.Attachment.Name ?? "", 80), type = Line(s.Attachment.Type, 60) },
-            }),
-            embeddedImagesLeftOut = outcome.SkippedInline > 0 ? outcome.SkippedInline : (int?)null,
-            remaining = outcome.Remaining.Count == 0 ? null : outcome.Remaining.GroupBy(r => r.Ref)
-                .Select(g => new { @ref = g.Key.ToString(), parts = g.Any(r => r.Part is null) ? null : g.Select(r => r.Part).Take(Attachments.MaxFiles) }),
-            errors = outcome.Failures.Count == 0 ? null : outcome.Failures.Take(MaxRefs)
-                .Select(f => new { @ref = f.Ref.ToString(), part = f.Part, code = f.Code, nextStep = f.NextStep }),
-            moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
-        });
+        // The paths matter most, so the sender's names give way if the answer becomes too long.
+        var full = Describe(outcome, 80);
+        return Answer.SizeOf(full) <= Answer.MaxBytes ? Answer.Json(full) : Answer.Json(Describe(outcome, 10));
     }
+
+    private static object Describe(SaveOutcome outcome, int nameLength) => new
+    {
+        items = outcome.Saved.Select(s => new
+        {
+            @ref = s.Ref.ToString(),
+            part = s.Attachment.Part,
+            path = s.File.Path,
+            size = s.File.Size,
+            sha256 = s.File.Sha256,
+            alreadySaved = s.File.Existing ? true : (bool?)null,
+            untrusted = new { name = Line(s.Attachment.Name ?? "", nameLength), type = Line(s.Attachment.Type, nameLength) },
+        }),
+        embeddedImagesLeftOut = outcome.SkippedInline > 0 ? outcome.SkippedInline : (int?)null,
+        remaining = outcome.Remaining.Count == 0 ? null : outcome.Remaining.Select(r => new { @ref = r.Ref.ToString(), skip = r.Skip }),
+        errors = outcome.Failures.Count == 0 ? null : outcome.Failures.Take(MaxRefs)
+            .Select(f => new { @ref = f.Ref.ToString(), part = f.Part, code = f.Code, nextStep = f.NextStep }),
+        moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
+    };
 
     [Description("Save a draft in the user's Drafts folder: a new email, a reply, or a reply to all. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients the draft has.")]
     public async Task<CallToolResult> CreateDraft(
@@ -278,12 +273,16 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             warnings = outcome.Warnings,
             untrusted = message is null ? null : new
             {
-                to = message.To.Mailboxes.Select(a => Line(a.ToString(), 150)),
-                cc = message.Cc.Mailboxes.Select(a => Line(a.ToString(), 150)),
+                to = People(message.To),
+                cc = People(message.Cc),
                 subject = Line(message.Subject ?? "", 300),
             },
         });
     }
+
+    /// <summary>The address is never shortened, because the user relies on it. A long name must not push it out.</summary>
+    private static IEnumerable<object> People(MimeKit.InternetAddressList list) =>
+        list.Mailboxes.Select(a => new { address = a.Address, name = string.IsNullOrEmpty(a.Name) ? null : Line(a.Name, 40) });
 
     private static object Entry(FoundMessage m, string? duplicateOf) => new
     {
@@ -299,8 +298,27 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         untrusted = new { from = Line(m.From, 200), subject = Line(m.Subject, 300) },
     };
 
-    private static object Full(MessageText m, int offset, int length, bool headers)
+    /// <summary>
+    /// What to try until a message fits. The text becomes shorter first, then everything the sender can make long, so
+    /// that some text can always be read.
+    /// </summary>
+    private static IEnumerable<(int Length, int Shrink)> Sizes(int maxChars)
     {
+        foreach (var shrink in new[] { 1, 3, 10 })
+        {
+            for (var length = maxChars; length >= Math.Min(maxChars, 1000); length = length * 3 / 4)
+            {
+                yield return (length, shrink);
+            }
+        }
+
+        yield return (200, 20);
+    }
+
+    private static object Full(MessageText m, int offset, int length, bool headers, int shrink)
+    {
+        string Line(string value, int max) => MailTools.Line(value, Math.Max(max / shrink, 20));
+        var listed = MaxAttachmentsListed / shrink;
         var text = m.Text.Text;
         var start = Boundary(text, Math.Min(offset, text.Length));
         var end = Boundary(text, (int)Math.Min((long)start + length, text.Length));
@@ -313,14 +331,14 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             processingLimitReached = m.Text.Cut ? true : (bool?)null,
             quotedTextRemoved = m.Text.QuotedRemoved,
             notices = Notices(m),
-            attachments = m.Attachments.Take(MaxAttachmentsListed).Select(a => new
+            attachments = m.Attachments.Take(listed).Select(a => new
             {
                 part = a.Part,
                 approximateSize = a.Size,
                 inline = a.Inline,
                 untrusted = new { name = Line(a.Name ?? "", 150), type = Line(a.Type, 100) },
             }),
-            attachmentTotal = m.Attachments.Count > MaxAttachmentsListed ? m.Attachments.Count : (int?)null,
+            attachmentTotal = m.Attachments.Count > listed ? m.Attachments.Count : (int?)null,
             untrusted = new
             {
                 from = Line(m.From, 200),
@@ -340,6 +358,11 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         if (m.ReplyTo is not null)
         {
             notices.Add("Replies go to another address than the sender's.");
+        }
+
+        if (m.TooManyParts)
+        {
+            notices.Add($"The email has more than {Parts.Max} parts. Only the first ones are shown.");
         }
 
         if (m.Text.HiddenRemoved > 0)

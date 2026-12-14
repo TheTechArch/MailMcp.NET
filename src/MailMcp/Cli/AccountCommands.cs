@@ -114,15 +114,24 @@ internal sealed class AccountCommands(IVault vault)
         }
 
         vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
-            ? [.. accounts.Select(a => a.Tag != account.Tag ? a : a with
-            {
-                Capabilities = a.Capabilities | capability, DownloadFolder = changed.DownloadFolder, DraftsFolder = changed.DraftsFolder, DisplayName = changed.DisplayName,
-            })]
+            ? [.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)]
             : throw NoSuchAccount());
         Console.WriteLine();
         Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
         Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
         return 0;
+    }
+
+    /// <summary>Takes only what was asked about, because another command may have changed the rest meanwhile.</summary>
+    internal static Account Merge(Account saved, Account answered, Capability capability)
+    {
+        var allowed = saved with { Capabilities = saved.Capabilities | capability };
+        return capability switch
+        {
+            Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
+            Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
+            _ => allowed,
+        };
     }
 
     public int Deny(string alias, string what)
@@ -198,8 +207,8 @@ internal sealed class AccountCommands(IVault vault)
             return null;
         }
 
-        var usable = folders.Where(f => f.CanOpen).Select(f => f.Path).ToList();
-        var suggestion = folders.FirstOrDefault(f => f is { Role: "drafts", CanOpen: true })?.Path;
+        var usable = folders.Where(f => f.CanOpen && Printable(f.Path) == f.Path).Select(f => f.Path).ToList();
+        var suggestion = folders.FirstOrDefault(f => f.Role == "drafts" && usable.Contains(f.Path))?.Path;
         Console.WriteLine();
         if (suggestion is null)
         {
@@ -243,6 +252,9 @@ internal sealed class AccountCommands(IVault vault)
 
     private static async Task<bool> CheckAsync(Account account, CancellationToken ct) => await FoldersAsync(account, ct) is not null;
 
+    /// <summary>Folder names come from the server and could otherwise control the terminal.</summary>
+    private static string Printable(string text) => Content.TextExtractor.RemoveInvisible(text.ReplaceLineEndings(" "), out _);
+
     /// <summary>Connects and shows the result. Null when it failed.</summary>
     private static async Task<IReadOnlyList<FolderInfo>?> FoldersAsync(Account account, CancellationToken ct)
     {
@@ -256,7 +268,7 @@ internal sealed class AccountCommands(IVault vault)
             Console.WriteLine($"  OK: encrypted connection, signed in, {folders.Count} folders found.");
             foreach (var f in folders.Where(f => f.Role is not null))
             {
-                Console.WriteLine($"    {f.Role}: {f.Path}{(f.Guessed ? " (guessed from the name)" : "")}");
+                Console.WriteLine($"    {f.Role}: {Printable(f.Path)}{(f.Guessed ? " (guessed from the name)" : "")}");
             }
 
             return folders;

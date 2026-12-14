@@ -47,7 +47,14 @@ internal static class DraftText
             var sender = people.ReplyTo.Count > 0 ? people.ReplyTo : people.From;
 
             // Answering an email the user sent means writing to the same people again.
-            var answerTo = people.From.Any(IsOwn) ? people.To : sender;
+            // Anyone can write the user's address as the sender, so only the Sent folder proves it.
+            var claimsOwn = people.From.Any(IsOwn);
+            var answerTo = claimsOwn && original.InSent ? people.To : sender;
+            if (claimsOwn && !original.InSent)
+            {
+                warnings.Add("The original claims to come from the user's own address but is not in the Sent folder. It may be forged. Tell the user.");
+            }
+
             var answerCc = request.Kind == DraftKind.ReplyAll ? [.. people.To, .. people.Cc] : new List<MailboxAddress>();
             var known = people.From.Concat(people.ReplyTo).Concat(people.To).Concat(people.Cc).Select(a => a.Address).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (to.Concat(cc).Any(a => !known.Contains(a.Address)))
@@ -55,13 +62,18 @@ internal static class DraftText
                 warnings.Add("The draft has recipients who were not in the original conversation.");
             }
 
-            if (original.ReplyTo is not null && !people.From.Any(IsOwn))
+            if (original.ReplyTo is not null && !(claimsOwn && original.InSent))
             {
                 warnings.Add("The sender asked for replies at another address than the one they wrote from. Tell the user.");
             }
 
-            to = [.. answerTo.Where(a => !IsOwn(a)).Select(Clean), .. to];
-            cc = [.. answerCc.Where(a => !IsOwn(a)).Select(Clean), .. cc];
+            if (answerTo.Concat(answerCc).Any(a => !IsUsable(a)))
+            {
+                warnings.Add("The original has addresses that cannot be used. They were left out.");
+            }
+
+            to = [.. answerTo.Where(a => !IsOwn(a) && IsUsable(a)).Select(Clean), .. to];
+            cc = [.. answerCc.Where(a => !IsOwn(a) && IsUsable(a)).Select(Clean), .. cc];
             subject ??= ReplySubject(original.Subject);
             if (request.QuoteOriginal && original.Text.Text.Length > 0)
             {
@@ -108,11 +120,15 @@ internal static class DraftText
         TextExtractor.RemoveInvisible(text, out var invisible);
         return text.Length <= 320 && invisible == 0 && !text.Any(char.IsControl)
             && MailboxAddress.TryParse(options, text, out var address)
-            && address.Route.Count == 0 && address.Address.All(char.IsAscii) && address.Address.Split('@') is [{ Length: > 0 }, var domain]
-            && Uri.CheckHostName(domain) == UriHostNameType.Dns
+            && IsUsable(address)
                 ? address
                 : throw new MailError("invalid_address", "Give each recipient as one address, such as kari@example.com or \"Kari Li\" <kari@example.com>.");
     }
+
+    private static bool IsUsable(MailboxAddress address) =>
+        address.Route.Count == 0 && address.Address is { Length: <= 254 } text
+        && text.All(c => char.IsAscii(c) && !char.IsControl(c) && c != ' ') && text.Split('@') is [{ Length: > 0 }, var domain]
+        && Uri.CheckHostName(domain) == UriHostNameType.Dns;
 
     /// <summary>The name comes from the sender, so it may hold line breaks or characters that reorder text.</summary>
     private static MailboxAddress Clean(MailboxAddress address) =>

@@ -82,6 +82,12 @@ catch (OperationCanceledException)
 {
     return 130;
 }
+catch (Exception e)
+{
+    // Only the type: the text could hold something a mail server wrote.
+    Console.Error.WriteLine($"internal_error: {e.GetType().Name}");
+    return 1;
+}
 
 static async Task<int> ServeAsync(IVault vault, string? onlyAccount, CancellationToken ct)
 {

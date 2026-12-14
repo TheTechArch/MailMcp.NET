@@ -9,9 +9,33 @@ namespace MailMcp.Policy;
 /// </summary>
 public sealed class Grant
 {
-    internal Grant(Account account) => Account = account;
+    private readonly Func<Account>? _current;
+
+    internal Grant(Account account, Func<Account>? current = null) => (Account, _current) = (account, current);
 
     internal Account Account { get; }
+
+    /// <summary>
+    /// Checks again. A call may have waited for a connection, and the user may have changed the account meanwhile.
+    /// </summary>
+    internal void Recheck()
+    {
+        if (_current is null)
+        {
+            return;
+        }
+
+        var now = _current();
+        if (now.Tag != Account.Tag)
+        {
+            throw MailError.Stale();
+        }
+
+        if (now with { Capabilities = Account.Capabilities } != Account)
+        {
+            throw new MailError("busy", "The account's settings have just been changed. Try again.");
+        }
+    }
 }
 
 /// <summary>
@@ -28,7 +52,7 @@ public sealed class Gate(IVault vault, string? onlyAccount = null)
         var accounts = Accounts();
         var account = accounts.FirstOrDefault(a => a.Alias == alias) ?? throw Unknown(accounts);
         return account.Capabilities.HasFlag(capability)
-            ? new Grant(account)
+            ? new Grant(account, () => Demand(alias, capability).Account)
             : throw new MailError("not_permitted", $"The account {account.Alias} does not allow this. The user can allow it in a terminal with: mailmcp account allow {account.Alias} {capability.ToString().ToLowerInvariant()}");
     }
 

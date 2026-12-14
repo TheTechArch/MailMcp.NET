@@ -7,6 +7,11 @@ namespace MailMcp.Tools;
 
 internal static class Answer
 {
+    /// <summary>NFR-PERF-04</summary>
+    public const int MaxBytes = 16 * 1024;
+
+    public static int SizeOf(object value) => JsonSerializer.SerializeToUtf8Bytes(value, Options).Length;
+
     public static readonly JsonSerializerOptions Options = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -35,12 +40,11 @@ internal static class Answer
 /// <summary>Keeps an answer within 16 KiB of JSON (NFR-PERF-04), with room for the cursor and errors.</summary>
 internal sealed class Budget
 {
-    private const int Limit = 16 * 1024;
-    private int _left = Limit - 3 * 1024;
+    private int _left = Answer.MaxBytes - 3 * 1024;
 
     public bool Fits(object item)
     {
-        var size = JsonSerializer.SerializeToUtf8Bytes(item, Answer.Options).Length + 1;
+        var size = Answer.SizeOf(item) + 1;
         if (size > _left)
         {
             return false;

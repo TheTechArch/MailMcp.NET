@@ -21,7 +21,6 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        Drafts.SettleTime = TimeSpan.FromMinutes(1);
         GuardedTool.Limit = GuardedTool.DefaultLimit;
         await _mail.DisposeAsync();
         Directory.Delete(_root, recursive: true);
@@ -202,8 +201,84 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
         var answer = await session.CallAsync("mail_save_attachments", new { refs = new[] { Ref(session) } });
 
         Assert.Equal(30, answer.GetProperty("items").GetArrayLength());
-        Assert.Equal(5, answer.GetProperty("remaining")[0].GetProperty("parts").GetArrayLength());
+        Assert.Equal(30, answer.GetProperty("remaining")[0].GetProperty("skip").GetInt32());
         Assert.True(answer.GetRawText().Length <= 16 * 1024, $"{answer.GetRawText().Length}");
+    }
+
+    [Fact]
+    public async Task Every_one_of_many_attachments_can_be_saved()
+    {
+        AddWith(1, string.Concat(Enumerable.Range(0, 100).Select(i => Attachment($"{i}.pdf", [(byte)i, 1]))));
+        await using var session = await StartAsync();
+        var skip = 0;
+        while (true)
+        {
+            var answer = await session.CallAsync("mail_save_attachments", new { refs = new[] { Ref(session) }, skip });
+            if (!answer.TryGetProperty("remaining", out var remaining))
+            {
+                break;
+            }
+
+            Assert.True(remaining[0].GetProperty("skip").GetInt32() > skip);
+            skip = remaining[0].GetProperty("skip").GetInt32();
+        }
+
+        Assert.Equal(100, Directory.GetFiles(Downloads).Length);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1000)]
+    [InlineData(1024 * 1024)]
+    public async Task Incomplete_attachment_is_never_saved(int endsAt)
+    {
+        AddWith(1, Attachment("a.pdf", new byte[2_000_000]));
+        _mail.ContentEndsAt = endsAt;
+        await using var session = await StartAsync();
+
+        Assert.Equal("incomplete", await session.ErrorAsync("mail_save_attachments", new { refs = new[] { Ref(session) } }));
+        Assert.Empty(Directory.GetFiles(Downloads));
+    }
+
+    [Fact]
+    public async Task Message_that_is_only_a_file_is_saved_without_its_headers()
+    {
+        _mail.Folders["INBOX"].Messages.Add(new FakeMessage
+        {
+            Uid = 1, Raw = "Subject: s\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n",
+        });
+        await using var session = await StartAsync();
+
+        var item = (await session.CallAsync("mail_save_attachments", new { refs = new[] { Ref(session) }, parts = new[] { "1" } })).GetProperty("items")[0];
+
+        Assert.Equal("ABC", File.ReadAllText(item.GetProperty("path").GetString()!));
+    }
+
+    [Fact]
+    public async Task Program_is_recognized_when_its_first_bytes_arrive_separately()
+    {
+        Directory.CreateDirectory(Downloads);
+        await using var file = DownloadFile.Create(Downloads);
+        file.Write("M"u8);
+        Assert.Equal("type_refused", Assert.Throws<MailError>(() => file.Write("Z\x90"u8)).Code);
+    }
+
+    [Fact]
+    public void Script_without_a_telling_name_is_refused_by_its_type() =>
+        Assert.Equal("type_refused", Assert.Throws<MailError>(() => FileNames.SafeExtension("notes", "application/x-javascript")).Code);
+
+    [Fact]
+    public async Task Very_long_file_names_never_make_the_text_unreadable()
+    {
+        var name = string.Concat(Enumerable.Repeat("%F0%9F%9A%97", 200));
+        AddWith(1, string.Concat(Enumerable.Range(0, 40).Select(i => Attachment("x", [1]).Replace("filename=\"x\"", $"filename*=utf-8''{name}.pdf"))));
+        _mail.Utf8Structure = true;
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_read", new { refs = new[] { Ref(session) }, headers = true });
+
+        Assert.Equal("hi", answer.GetProperty("items")[0].GetProperty("untrusted").GetProperty("body").GetString());
+        Assert.Equal(40, answer.GetProperty("items")[0].GetProperty("attachmentTotal").GetInt32());
     }
 
     [Fact]
@@ -263,6 +338,30 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
         Assert.Equal("not_permitted", await session.ErrorAsync("mail_create_draft", new { requestId = "request-2", kind = "reply", @ref = Ref(session), body = "x" }));
         Assert.Equal("not_permitted", await session.ErrorAsync("mail_save_attachments", new { refs = new[] { Ref(session) } }));
         Assert.Equal(0, _mail.Connections);
+    }
+
+    [Fact]
+    public async Task Permission_taken_away_while_a_call_waits_stops_it()
+    {
+        await using var session = await StartAsync();
+        _mail.Folders["INBOX"].Messages.Add(new FakeMessage { Uid = 1, Raw = "Subject: s\r\n\r\nx" });
+        _mail.OnCommand = verb =>
+        {
+            if (verb == "UID SEARCH")
+            {
+                // The draft call is waiting for the connection by now.
+                Thread.Sleep(500);
+                session.Vault.Accounts[0] = session.Vault.Accounts[0] with { Capabilities = Capability.Read };
+            }
+        };
+
+        var search = session.CallAsync("mail_search");
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        var draft = session.ErrorAsync("mail_create_draft", Draft());
+
+        Assert.Equal("not_permitted", await draft);
+        await search;
+        Assert.Empty(Saved);
     }
 
     [Fact]
@@ -338,7 +437,7 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Draft_that_never_arrived_is_saved_later_but_not_at_once()
+    public async Task Uncertain_draft_is_looked_for_but_never_saved_again()
     {
         await using var session = await StartAsync();
         _mail.DropOnceOn = "APPEND";
@@ -347,8 +446,64 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
         Assert.Equal("unknown_outcome", await session.ErrorAsync("mail_create_draft", Draft()));
         Assert.Empty(Saved);
 
-        Drafts.SettleTime = TimeSpan.Zero;
-        await session.CallAsync("mail_create_draft", Draft());
+        await session.CallAsync("mail_create_draft", Draft("request-2"));
+        Assert.Single(Saved);
+    }
+
+    [Fact]
+    public async Task Draft_moved_by_the_user_before_the_retry_is_not_saved_again()
+    {
+        await using var session = await StartAsync();
+        _mail.LoseAppendAnswer = true;
+        await session.RawAsync("mail_create_draft", Draft());
+        Assert.Single(Saved);
+        Saved.Clear();
+
+        Assert.Equal("unknown_outcome", await session.ErrorAsync("mail_create_draft", Draft()));
+        Assert.Empty(Saved);
+    }
+
+    [Fact]
+    public async Task Two_processes_recovering_the_same_draft_do_not_save_it_again()
+    {
+        var account = Account();
+        await using var first = await StartAsync(account);
+        await using var second = await StartAsync(account);
+        _mail.DropOnceOn = "APPEND";
+        await first.RawAsync("mail_create_draft", Draft());
+
+        await Task.WhenAll(first.RawAsync("mail_create_draft", Draft()), second.RawAsync("mail_create_draft", Draft()));
+
+        Assert.Empty(Saved);
+    }
+
+    [Fact]
+    public async Task Recovery_uses_the_old_folder_and_the_exact_message_only()
+    {
+        _mail.Folders["New drafts"] = new FakeFolder();
+        await using var session = await StartAsync();
+        _mail.LoseAppendAnswer = true;
+        await session.RawAsync("mail_create_draft", Draft());
+        session.Vault.Accounts[0] = session.Vault.Accounts[0] with { DraftsFolder = "New drafts" };
+        Saved.Add(new FakeMessage { Uid = 9, Raw = Saved[0].Raw.Replace("Message-Id: <", "Message-Id: <x") });
+
+        var answer = await session.CallAsync("mail_create_draft", Draft());
+
+        Assert.Equal(Ref(session, folder: "Drafts"), answer.GetProperty("ref").GetString());
+        Assert.Empty(_mail.Folders["New drafts"].Messages);
+    }
+
+    [Fact]
+    public async Task Failing_to_find_the_number_is_not_reported_as_a_failure_to_save()
+    {
+        _mail.ReportAppendedUid = false;
+        await using var session = await StartAsync();
+        _mail.DropOnceOn = "UID SEARCH";
+
+        var answer = await session.CallAsync("mail_create_draft", Draft());
+
+        Assert.False(answer.GetProperty("repeated").GetBoolean());
+        Assert.False(answer.TryGetProperty("ref", out _));
         Assert.Single(Saved);
     }
 
@@ -423,15 +578,57 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     [Fact]
     public async Task Reply_to_own_sent_message_goes_to_its_recipients()
     {
-        AddText("From: work@example.com\r\nTo: kari@example.com\r\nSubject: Re: s\r\nMessage-ID: <m@x>\r\n");
+        _mail.Folders["Sent"] = new FakeFolder("\\Sent");
+        _mail.Folders["Sent"].Messages.Add(new FakeMessage { Uid = 1, Raw = "From: work@example.com\r\nTo: kari@example.com\r\nSubject: Re: s\r\nMessage-ID: <m@x>\r\n" + "Content-Type: text/plain\r\n\r\nOriginal text\r\n" });
         await using var session = await StartAsync();
 
-        await session.CallAsync("mail_create_draft", new { requestId = "request-1", kind = "reply", @ref = Ref(session), body = "Reminder", quoteOriginal = false });
+        await session.CallAsync("mail_create_draft", new { requestId = "request-1", kind = "reply", @ref = Ref(session, folder: "Sent"), body = "Reminder", quoteOriginal = false });
 
         var mime = Assert.Single(Saved).Mime();
         Assert.Equal(["kari@example.com"], mime.To.Mailboxes.Select(a => a.Address));
         Assert.Equal("Re: s", mime.Subject);
         Assert.DoesNotContain("Original", mime.TextBody);
+    }
+
+    [Fact]
+    public async Task Forged_own_address_cannot_choose_the_recipients()
+    {
+        AddText("From: work@example.com\r\nReply-To: kari@example.com\r\nTo: evil@evil.example\r\nSubject: s\r\n");
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", new { requestId = "request-1", kind = "reply", @ref = Ref(session), body = "x" });
+
+        Assert.Equal(["kari@example.com"], Assert.Single(Saved).Mime().To.Mailboxes.Select(a => a.Address));
+        Assert.Contains("forged", answer.GetProperty("warnings")[0].GetString());
+        Assert.Equal(2, answer.GetProperty("warnings").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Long_names_never_hide_an_address()
+    {
+        var people = string.Join(", ", Enumerable.Range(0, 49).Select(i => $"\"{new string('n', 200)}\" <{i}{new string('a', 60)}@{new string('b', 60)}.example>"));
+        AddText($"From: \"{new string('n', 300)}\" <evil@evil.example>\r\nTo: {people}\r\nSubject: s\r\n");
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_create_draft", new { requestId = "request-1", kind = "reply_all", @ref = Ref(session), body = "x" });
+
+        var mime = Assert.Single(Saved).Mime();
+        var shown = new[] { "to", "cc" }.SelectMany(f => answer.GetProperty("untrusted").GetProperty(f).EnumerateArray()).Select(a => a.GetProperty("address").GetString());
+        Assert.Equal(mime.To.Mailboxes.Concat(mime.Cc.Mailboxes).Select(a => a.Address), shown);
+        Assert.True(answer.GetRawText().Length <= 16 * 1024, $"{answer.GetRawText().Length}");
+    }
+
+    [Fact]
+    public async Task Simple_message_gives_its_text_without_headers()
+    {
+        AddText("Received: from secret.internal\r\nFrom: kari@example.com\r\nBcc: hidden@example.com\r\nSubject: s\r\n");
+        await using var session = await StartAsync();
+
+        var read = await session.CallAsync("mail_read", new { refs = new[] { Ref(session) } });
+        await session.CallAsync("mail_create_draft", new { requestId = "request-1", kind = "reply", @ref = Ref(session), body = "x" });
+
+        Assert.Equal("Original text", read.GetProperty("items")[0].GetProperty("untrusted").GetProperty("body").GetString());
+        Assert.DoesNotContain("secret.internal", Assert.Single(Saved).Mime().TextBody);
     }
 
     [Fact]
@@ -500,6 +697,17 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
 
 public sealed class SavedAccountTests
 {
+    [Fact]
+    public void Answer_about_one_permission_leaves_the_other_settings_alone()
+    {
+        var old = JsonSerializer.Deserialize<Account>("""{"Alias":"work","Tag":"abc234","Address":"a@example.com","Host":"h","Port":993,"Tls":0,"UserName":"a","Password":"p","Capabilities":1,"DraftsFolder":"Old"}""")!;
+        var saved = old with { DraftsFolder = "New", Capabilities = Capability.Read | Capability.Draft };
+
+        var merged = AccountCommands.Merge(saved, old with { DownloadFolder = "D" }, Capability.Download);
+
+        Assert.Equal(("New", "D", (Capability)7), (merged.DraftsFolder, merged.DownloadFolder, merged.Capabilities));
+    }
+
     [Fact]
     public void Account_saved_by_the_first_version_can_still_be_read()
     {

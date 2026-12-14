@@ -20,6 +20,8 @@ internal static class FileNames
         "settingcontent-ms", "sh", "sys", "theme", "url", "vb", "vbe", "vbs", "vhd", "vhdx", "website", "ws", "wsc", "wsf", "wsh", "xbap", "xll",
     ];
 
+    private static readonly string[] RefusedTypeWords = ["script", "x-sh", "x-csh", "x-bat", "msdownload", "msdos", "executable", "java-archive", "x-msi", "x-ms-shortcut", "hta"];
+
     private static readonly HashSet<string> Known =
     [
         "7z", "aac", "ai", "avi", "bmp", "csv", "doc", "docx", "dwg", "dxf", "eml", "epub", "eps", "flac", "gif", "gz", "heic", "heif", "ics",
@@ -36,7 +38,7 @@ internal static class FileNames
         var extensions = parts.Select(p => p.LastIndexOf('.') is var dot and >= 0 ? p[(dot + 1)..].Trim().ToLowerInvariant() : "").ToList();
         if (extensions.Any(Refused.Contains))
         {
-            throw new MailError("type_refused", "Programs and scripts are not saved. The user can open the message in their mail program.");
+            throw Program();
         }
 
         var extension = extensions[^1];
@@ -49,8 +51,18 @@ internal static class FileNames
             extension = fromType.TrimStart('.').ToLowerInvariant();
         }
 
-        return Known.Contains(extension) ? extension : "bin";
+        if (Known.Contains(extension))
+        {
+            return extension;
+        }
+
+        // Only then, because some mail programs describe every file as a program.
+        return Refused.Contains(extension) || (!type.EndsWith("/postscript", StringComparison.OrdinalIgnoreCase) && RefusedTypeWords.Any(w => type.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            ? throw Program()
+            : "bin";
     }
+
+    private static MailError Program() => new("type_refused", "Programs and scripts are not saved. The user can open the message in their mail program.");
 
     /// <summary>The digest keeps equal numbers from different folders and accounts apart.</summary>
     public static string For(MessageRef reference, string part, DateTimeOffset received)
@@ -74,6 +86,7 @@ internal sealed class DownloadFile : IAsyncDisposable
     private readonly FileStream _stream;
     private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     private long _size;
+    private byte? _first;
 
     private DownloadFile(string folder, string temporary, FileStream stream) => (_folder, _temporary, _stream) = (folder, temporary, stream);
 
@@ -108,9 +121,15 @@ internal sealed class DownloadFile : IAsyncDisposable
     public void Write(ReadOnlySpan<byte> data)
     {
         // Checked by content too, because a program can be called "report.pdf".
-        if (_size == 0 && data.StartsWith("MZ"u8))
+        // The two bytes may arrive in separate writes.
+        if (data.Length > 0 && _size < 2 && (_size == 0 ? data.StartsWith("MZ"u8) : _first == (byte)'M' && data[0] == (byte)'Z'))
         {
             throw new MailError("type_refused", "This file is a program, so it is not saved. The user can open the message in their mail program.");
+        }
+
+        if (_size == 0 && data.Length > 0)
+        {
+            _first = data[0];
         }
 
         _size += data.Length;

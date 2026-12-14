@@ -53,6 +53,24 @@ public sealed class FakeImapServer : IAsyncDisposable
     public bool LoseAppendAnswer { get; set; }
 
     public bool RefuseAppend { get; set; }
+
+    /// <summary>Claims this range of matches in a few bytes.</summary>
+    public string? CompactSearchResult { get; set; }
+
+    /// <summary>Delivers no content beyond this position, like a faulty server.</summary>
+    public int? ContentEndsAt { get; set; }
+
+    /// <summary>Sent before the answer to FETCH, as when another program changes a flag.</summary>
+    public string? UnrelatedUpdate { get; set; }
+
+    /// <summary>Runs when a command arrives, before it is answered.</summary>
+    public Action<string>? OnCommand { get; set; }
+
+    /// <summary>Puts file names in the structure as raw UTF-8.</summary>
+    public bool Utf8Structure { get; set; }
+
+    /// <summary>Sent instead of the real structure.</summary>
+    public string? StructureOverride { get; set; }
     public bool ReportAppendedUid { get; set; } = true;
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -112,9 +130,9 @@ public sealed class FakeImapServer : IAsyncDisposable
             stream = tls;
         }
 
-        async Task Send(string text) => await stream.WriteAsync(Encoding.Latin1.GetBytes(text));
+        async Task Send(string text) => await stream.WriteAsync((Utf8Structure ? Encoding.UTF8 : Encoding.Latin1).GetBytes(text));
 
-        const string capabilities = "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE UIDPLUS AUTH=PLAIN SASL-IR";
+        var capabilities = (CompactSearchResult is null ? "" : "ESEARCH ") + "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE UIDPLUS AUTH=PLAIN SASL-IR";
         await Send($"* OK [CAPABILITY {capabilities}] ready\r\n");
         FakeFolder? open = null;
 
@@ -129,6 +147,7 @@ public sealed class FakeImapServer : IAsyncDisposable
             }
 
             Commands.Enqueue(verb is "AUTHENTICATE" or "LOGIN" or "APPEND" ? verb : $"{verb} {rest}".Trim());
+            OnCommand?.Invoke(verb);
             if (HangOn == verb)
             {
                 await Task.Delay(Timeout.Infinite, _stop.Token);
@@ -169,7 +188,7 @@ public sealed class FakeImapServer : IAsyncDisposable
                     var name = rest.Split(" (")[0].Trim('"');
                     if (Folders.TryGetValue(name, out open))
                     {
-                        await Send($"* FLAGS (\\Seen \\Flagged)\r\n* {open.Messages.Count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {open.UidValidity}] ok\r\n* OK [UIDNEXT 99999] ok\r\n{tag} OK [READ-ONLY] done\r\n");
+                        await Send($"* FLAGS (\\Seen \\Flagged)\r\n* {open.Messages.Count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {open.UidValidity}] ok\r\n* OK [UIDNEXT {open.Messages.Select(m => m.Uid).DefaultIfEmpty().Max() + 1}] ok\r\n{tag} OK [READ-ONLY] done\r\n");
                     }
                     else
                     {
@@ -178,11 +197,18 @@ public sealed class FakeImapServer : IAsyncDisposable
 
                     break;
                 case "UID SEARCH":
+                    if (CompactSearchResult is not null)
+                    {
+                        await Send($"* ESEARCH (TAG \"{tag}\") UID ALL {CompactSearchResult}\r\n{tag} OK done\r\n");
+                        break;
+                    }
+
                     var found = Search(open!, rest);
                     await Send($"* SEARCH{string.Concat(found.Select(u => " " + u))}\r\n{tag} OK done\r\n");
                     break;
                 case "UID FETCH":
-                    await FetchAsync(open!, rest, Send);
+                    await Send(UnrelatedUpdate ?? "");
+                    await FetchAsync(open!, rest, StructureOverride, ContentEndsAt, Send);
                     await Send($"{tag} OK done\r\n");
                     break;
                 case "APPEND":
@@ -339,7 +365,7 @@ public sealed class FakeImapServer : IAsyncDisposable
         return uid >= ends.Min() && uid <= ends.Max();
     });
 
-    private static async Task FetchAsync(FakeFolder folder, string rest, Func<string, Task> send)
+    private static async Task FetchAsync(FakeFolder folder, string rest, string? structure, int? endsAt, Func<string, Task> send)
     {
         var space = rest.IndexOf(' ');
         var (set, items) = (rest[..space], rest[(space + 1)..]);
@@ -363,7 +389,7 @@ public sealed class FakeImapServer : IAsyncDisposable
 
             if (items.Contains("BODYSTRUCTURE"))
             {
-                reply.Add("BODYSTRUCTURE " + Structure(message.Mime().Body!));
+                reply.Add("BODYSTRUCTURE " + (structure ?? Structure(message.Mime().Body!)));
             }
 
             var at = items.IndexOf("BODY.PEEK[", StringComparison.Ordinal);
@@ -371,6 +397,11 @@ public sealed class FakeImapServer : IAsyncDisposable
             {
                 var section = items[(at + 10)..items.IndexOf(']', at)];
                 var content = Section(message, section);
+                if (endsAt is { } end && !section.StartsWith("HEADER") && content.Length > end)
+                {
+                    content = content[..end];
+                }
+
                 var partial = items.IndexOf('<', at);
                 var label = $"BODY[{section}]";
                 if (partial >= 0)
@@ -394,6 +425,17 @@ public sealed class FakeImapServer : IAsyncDisposable
             var names = Words(section["HEADER.FIELDS".Length..]).ToHashSet(StringComparer.OrdinalIgnoreCase);
             return string.Concat(message.Mime().Headers.Where(h => names.Contains(h.Field))
                 .Select(h => h.Field + ":" + Encoding.Latin1.GetString(h.RawValue))) + "\r\n";
+        }
+
+        // As real servers do: nothing means the whole message, and TEXT everything after the headers.
+        if (section.Length == 0)
+        {
+            return message.Raw;
+        }
+
+        if (section == "TEXT")
+        {
+            return message.Raw[(message.Raw.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4)..];
         }
 
         MimeEntity part = message.Mime().Body!;

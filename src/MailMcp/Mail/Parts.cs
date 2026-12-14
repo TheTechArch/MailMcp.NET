@@ -11,13 +11,21 @@ public sealed record AttachmentInfo(string Part, string? Name, string Type, long
 /// <summary>Picks the readable text and the attachments from the structure the server describes.</summary>
 internal static class Parts
 {
-    private const int Max = 500;
+    public const int Max = 500;
+
+    /// <summary>
+    /// A message without parts has no part number. Asking for an empty one gives the entire message with its headers.
+    /// </summary>
+    public static string Section(BodyPart part) => part.PartSpecifier.Length == 0 ? "TEXT" : part.PartSpecifier;
+
+    /// <summary>The number shown to the assistant.</summary>
+    public static string Number(BodyPart part) => part.PartSpecifier.Length == 0 ? "1" : part.PartSpecifier;
 
     public static IEnumerable<AttachmentInfo> Attachments(IMessageSummary summary) =>
         Leaves(summary)
             .Where(p => p.IsAttachment || !string.IsNullOrEmpty(p.FileName) || p is not BodyPartText)
             .Select(p => new AttachmentInfo(
-                p.PartSpecifier, p.FileName, p.ContentType.MimeType, DecodedSize(p),
+                Number(p), p.FileName, p.ContentType.MimeType, DecodedSize(p),
                 Inline: !p.IsAttachment && !string.IsNullOrEmpty(p.ContentId) && p.ContentType.IsMimeType("image", "*")));
 
     /// <summary>Base64 turns 57 bytes into a line of 78.</summary>

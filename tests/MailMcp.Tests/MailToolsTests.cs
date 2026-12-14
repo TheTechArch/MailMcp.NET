@@ -88,6 +88,63 @@ public sealed class MailToolsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Later_pages_leave_out_new_mail_also_in_a_folder_that_gave_nothing_yet()
+    {
+        _mail.Folders["Old"] = new FakeFolder();
+        for (uint i = 1; i <= 4; i++)
+        {
+            Add(i, Simple($"in {i}"));
+            Add(i, Simple($"old {i}"), "Old", DateTimeOffset.Now.AddDays(-50));
+        }
+
+        await using var session = await StartAsync();
+        var folders = new[] { "inbox", "Old" };
+        var first = await session.CallAsync("mail_search", new { folders, limit = 2 });
+        Add(50, Simple("NEW"), "Old");
+        var second = await session.CallAsync("mail_search", new { folders, limit = 10, cursor = first.GetProperty("nextCursor").GetString() });
+
+        Assert.Equal(["in 2", "in 1", "old 4", "old 3", "old 2", "old 1"], Subjects(second));
+    }
+
+    [Fact]
+    public async Task Cursor_is_not_used_for_an_account_that_was_set_up_again()
+    {
+        Add(1, Simple("a"));
+        Add(2, Simple("b"));
+        await using var session = await StartAsync();
+        var cursor = (await session.CallAsync("mail_search", new { subject = "", limit = 1 })).GetProperty("nextCursor").GetString();
+        session.Vault.Accounts[0] = Session.AccountFor(_mail);
+        var commands = _mail.Commands.Count;
+
+        Assert.Equal("stale_reference", await session.ErrorAsync("mail_search", new { subject = "", limit = 1, cursor }));
+        Assert.Equal(commands, _mail.Commands.Count);
+    }
+
+    [Fact]
+    public async Task Update_about_another_message_is_not_a_result()
+    {
+        Add(1, Simple("wanted"));
+        Add(2, Simple("other"));
+        _mail.UnrelatedUpdate = "* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n";
+        await using var session = await StartAsync();
+
+        Assert.Equal(["wanted"], Subjects(await session.CallAsync("mail_search", new { subject = "wanted" })));
+    }
+
+    [Fact]
+    public async Task Billions_of_claimed_matches_are_refused_without_using_memory()
+    {
+        Add(1, Simple("a"));
+        _mail.CompactSearchResult = "1:4294967294";
+        await using var session = await StartAsync();
+        var before = GC.GetTotalAllocatedBytes();
+
+        var code = await session.ErrorAsync("mail_search", new { limit = 1 });
+        Assert.True(code == "too_large", session.Log.ToString());
+        Assert.True(GC.GetTotalAllocatedBytes() - before < 50_000_000);
+    }
+
+    [Fact]
     public async Task Search_leaves_out_deleted_mail_and_other_days()
     {
         var today = new DateTimeOffset(DateTime.Today);

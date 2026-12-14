@@ -45,6 +45,10 @@ public sealed class Search(Gate gate, Connections connections)
 {
     private const int MaxFolders = 10;
     private const int ChunkSize = 50;
+
+    /// <summary>A hostile server can claim billions of matches in a few bytes.</summary>
+    private const int MaxMatches = 1_000_000;
+
     private const int MaxExaminedForAttachments = 500;
     private const int TextSearchDays = 90;
 
@@ -67,6 +71,11 @@ public sealed class Search(Gate gate, Connections connections)
         }
 
         var cursor = cursorText is null ? null : Cursor.Parse(cursorText, request);
+        if (cursor?.Positions.Any(p => !grants.Any(g => g.Account.Alias == p.Account && g.Account.Tag == p.Tag)) == true)
+        {
+            throw new MailError("stale_reference", "An account was set up again since the last page. Start the search again without a cursor.");
+        }
+
         var assumedSince = cursor is not null
             ? cursor.Since
             : request is { Text: not null, Since: null, MessageId: null }
@@ -190,6 +199,14 @@ public sealed class Search(Gate gate, Connections connections)
             ? await folder.SearchAsync(query, ct)
             : await folder.SearchAsync(new UniqueIdRange(UniqueId.MinValue, new UniqueId(position.Below - 1)), query, ct);
 
+        if (HasMoreThan(matches, MaxMatches))
+        {
+            throw new MailError("too_large", "The folder has too many matches. Use a shorter period or more filters.");
+        }
+
+        // Mail that arrives later stays out of the following pages, also when this folder gives nothing to this one.
+        scan.StartedBelow ??= Math.Max(folder.UidNext?.Id ?? 1, matches.Count == 0 ? 1 : matches.Max(u => u.Id) + 1);
+
         // These two are checked below, so the server's number would be too high.
         scan.MatchCount = position is null && request.MessageId is null && request.HasAttachments is null ? matches.Count : null;
         if (request.Limit == 0)
@@ -201,12 +218,15 @@ public sealed class Search(Gate gate, Connections connections)
         foreach (var chunk in matches.OrderByDescending(u => u.Id).Chunk(ChunkSize))
         {
             var summaries = await folder.FetchAsync(chunk, ListFields, ct);
-            foreach (var summary in summaries.OrderByDescending(s => s.UniqueId.Id))
+
+            // Servers may also report other messages here, for example when a flag changes.
+            var asked = chunk.Select(u => u.Id).ToHashSet();
+            foreach (var summary in summaries.Where(s => asked.Contains(s.UniqueId.Id)).OrderByDescending(s => s.UniqueId.Id))
             {
                 scan.ScannedTo = summary.UniqueId.Id;
                 examined++;
                 var message = Describe(scan, summary);
-                if (Matches(message, request))
+                if (summary.Flags?.HasFlag(MessageFlags.Deleted) != true && Matches(message, request))
                 {
                     scan.Found.Add(message);
                 }
@@ -219,6 +239,21 @@ public sealed class Search(Gate gate, Connections connections)
         }
 
         scan.ScannedTo = 1;
+    }
+
+    /// <summary>A plain loop, because the library's Count, also used by Skip and Take, goes through every match.</summary>
+    private static bool HasMoreThan(IEnumerable<UniqueId> matches, int limit)
+    {
+        var count = 0;
+        foreach (var _ in matches)
+        {
+            if (++count > limit)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static FoundMessage Describe(FolderScan scan, IMessageSummary summary)
@@ -278,12 +313,12 @@ public sealed class Search(Gate gate, Connections connections)
         public uint ScannedTo { get; set; } = 1;
 
         /// <summary>The next page continues below the last message that was returned or ruled out.</summary>
-        public FolderPosition Position() => new(Account.Alias, Folder!, UidValidity,
+        public FolderPosition Position() => new(Account.Alias, Account.Tag, Folder!, UidValidity,
             Taken == Found.Count ? ScannedTo : Taken > 0 ? Found[Taken - 1].Ref.Uid : StartedBelow ?? uint.MaxValue);
     }
 
     /// <param name="Below">Messages with a lower UID are still to be examined; 1 means finished.</param>
-    internal sealed record FolderPosition(string Account, string Folder, uint UidValidity, uint Below);
+    internal sealed record FolderPosition(string Account, string Tag, string Folder, uint UidValidity, uint Below);
 
     internal sealed record Cursor(string Filters, DateOnly? Since, IReadOnlyList<FolderPosition> Positions)
     {

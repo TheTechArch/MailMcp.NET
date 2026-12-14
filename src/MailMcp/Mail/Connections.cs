@@ -59,6 +59,7 @@ public sealed class Connections : IAsyncDisposable
 
             while (true)
             {
+                grant.Recheck();
                 var reused = slot.Client is { IsConnected: true, IsAuthenticated: true };
                 try
                 {
@@ -70,6 +71,11 @@ public sealed class Connections : IAsyncDisposable
 
                     slot.Traffic!.Restart(files ? LimitedStream.FileLimit : LimitedStream.Limit);
                     return await operation(slot.Client!, ct);
+                }
+                catch (CommandException e)
+                {
+                    // The server's own text stays out of every message we show.
+                    throw new MailError("server_refused", "The mail server refused the request. Try again later.", e);
                 }
                 catch (Exception e) when (e is IOException or SocketException or ProtocolException or ServiceNotConnectedException)
                 {
@@ -92,7 +98,7 @@ public sealed class Connections : IAsyncDisposable
                     slot.Close();
                     throw SignInRefused(e);
                 }
-                catch (Exception e) when (e is not MailError and not CommandException)
+                catch (Exception e) when (e is not MailError)
                 {
                     slot.Close();
                     throw;

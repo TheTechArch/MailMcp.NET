@@ -13,10 +13,10 @@ public sealed record AttachmentResult(MessageRef Ref, AttachmentInfo Attachment,
 public sealed record AttachmentFailure(MessageRef Ref, string? Part, string Code, string NextStep);
 
 /// <param name="SkippedInline">Embedded images that were left out.</param>
-/// <param name="Remaining">What was not tried, because the call reached one of its limits.</param>
+/// <param name="Remaining">What was not tried, because the call reached one of its limits: how many of the message's attachments to skip next time.</param>
 public sealed record SaveOutcome(
     IReadOnlyList<AttachmentResult> Saved, IReadOnlyList<AttachmentFailure> Failures,
-    IReadOnlyList<(MessageRef Ref, string? Part)> Remaining, int SkippedInline);
+    IReadOnlyList<(MessageRef Ref, int Skip)> Remaining, int SkippedInline);
 
 /// <summary>Saves attachments to the account's download folder (FR-ATT-02, SEC-11).</summary>
 public sealed class Attachments(Gate gate, Connections connections)
@@ -32,23 +32,23 @@ public sealed class Attachments(Gate gate, Connections connections)
         new(MessageSummaryItems.UniqueId | MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure);
 
     public async Task<SaveOutcome> SaveAsync(
-        IReadOnlyList<MessageRef> refs, IReadOnlyList<string>? parts, bool includeInline, CancellationToken ct)
+        IReadOnlyList<MessageRef> refs, IReadOnlyList<string>? parts, bool includeInline, int skip, CancellationToken ct)
     {
         var granted = refs.Select(r => (Ref: r, Grant: gate.Demand(r, Capability.Download))).ToList();
         var watch = Stopwatch.StartNew();
         var saved = new List<AttachmentResult>();
         var failures = new List<AttachmentFailure>();
-        var remaining = new List<(MessageRef, string?)>();
+        var remaining = new List<(MessageRef, int)>();
         var skippedInline = 0;
         long bytes = 0;
 
-        bool Full() => watch.Elapsed > StartLimit || saved.Count >= MaxFiles || bytes >= MaxCallBytes;
+        bool Full(long next = 0) => watch.Elapsed > StartLimit || saved.Count + failures.Count >= MaxFiles || bytes + next > MaxCallBytes;
 
         foreach (var (reference, grant) in granted)
         {
             if (Full())
             {
-                remaining.Add((reference, null));
+                remaining.Add((reference, skip));
                 continue;
             }
 
@@ -72,18 +72,21 @@ public sealed class Attachments(Gate gate, Connections connections)
                 continue;
             }
 
-            foreach (var attachment in wanted)
+            foreach (var (attachment, index) in wanted.Select((a, i) => (a, i)).Skip(skip))
             {
-                if (Full())
+                // A larger one is refused anyway. Waiting for room for it would never end.
+                var expected = Math.Min(attachment.Size, DownloadFile.MaxBytes);
+                if (Full(expected))
                 {
-                    remaining.Add((reference, attachment.Part));
-                    continue;
+                    remaining.Add((reference, index));
+                    break;
                 }
 
                 try
                 {
+                    // Counted before the result is known, because a failed transfer costs time and traffic too.
+                    bytes += expected;
                     var file = await SaveOneAsync(reference, grant, summary, attachment, ct);
-                    bytes += file.Size;
                     saved.Add(new(reference, attachment, file));
                 }
                 catch (MailError e)
@@ -99,7 +102,7 @@ public sealed class Attachments(Gate gate, Connections connections)
     private async Task<SavedFile> SaveOneAsync(
         MessageRef reference, Grant grant, IMessageSummary summary, AttachmentInfo attachment, CancellationToken ct)
     {
-        var part = summary.BodyParts.First(p => p.PartSpecifier == attachment.Part);
+        var part = summary.BodyParts.First(p => Parts.Number(p) == attachment.Part);
         var extension = FileNames.SafeExtension(attachment.Name, attachment.Type);
 
         // Transfer encoding adds about a third, and line breaks a little more.
@@ -116,10 +119,10 @@ public sealed class Attachments(Gate gate, Connections connections)
             var folder = (await Folders.OpenMessageAsync(client, reference, Structure, token)).Folder;
             var uid = new UniqueId(reference.UidValidity, reference.Uid);
             var decoder = DecoderFor(part.ContentTransferEncoding);
-            for (var offset = 0L; ; offset += ChunkBytes)
+            for (var offset = 0L; ;)
             {
                 using var chunk = new MemoryStream();
-                await using (var stream = await folder.GetStreamAsync(uid, part, offset, ChunkBytes, token))
+                await using (var stream = await folder.GetStreamAsync(uid, Parts.Section(part), offset, ChunkBytes, token))
                 {
                     await stream.CopyToAsync(chunk, token);
                 }
@@ -127,7 +130,13 @@ public sealed class Attachments(Gate gate, Connections connections)
                 var length = (int)chunk.Length;
                 var output = new byte[decoder.EstimateOutputLength(length)];
                 file.Write(output.AsSpan(0, decoder.Decode(chunk.GetBuffer(), 0, length, output)));
-                if (length < ChunkBytes)
+                offset += length;
+                if (length == 0 && offset < part.Octets)
+                {
+                    throw new MailError("incomplete", "The mail server delivered only a part of the attachment, so it was not saved. Try again, or save it from the mail program.");
+                }
+
+                if (length == 0 || (length < ChunkBytes && offset >= part.Octets))
                 {
                     return file.Finish(name, extension);
                 }

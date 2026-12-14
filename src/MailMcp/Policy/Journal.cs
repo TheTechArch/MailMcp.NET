@@ -11,12 +11,10 @@ public sealed record JournalEntry(
 
 /// <summary>
 /// Remembers drafts across calls, processes and restarts, so repeating a request never gives a second one
-/// (FR-COMP-14).
+/// (FR-COMP-14). Entries are kept for good; each takes about 300 bytes.
 /// </summary>
 public sealed class Journal(string folder)
 {
-    private static readonly TimeSpan Keep = TimeSpan.FromDays(180);
-
     private readonly string _path = Path.Combine(folder, "drafts.json");
 
     public static Journal ForCurrentUser() => new(UserFolder.Path);
@@ -36,9 +34,10 @@ public sealed class Journal(string folder)
         return added;
     }
 
-    public void Replace(JournalEntry entry) => Change(entries => [.. entries.Where(e => !Same(e, entry)), entry]);
+    /// <summary>Changes only the very entry that was read or added, never one that replaced it.</summary>
+    public void Replace(JournalEntry entry) => Change(entries => [.. entries.Select(e => e.DraftId == entry.DraftId ? entry : e)]);
 
-    public void Remove(JournalEntry entry) => Change(entries => [.. entries.Where(e => !Same(e, entry))]);
+    public void Remove(JournalEntry entry) => Change(entries => [.. entries.Where(e => e.DraftId != entry.DraftId)]);
 
     private static bool Same(JournalEntry a, JournalEntry b) => a.AccountTag == b.AccountTag && a.RequestId == b.RequestId;
 
@@ -49,7 +48,7 @@ public sealed class Journal(string folder)
             Directory.CreateDirectory(folder);
             using var held = UserFolder.Lock(Path.Combine(folder, "drafts.lock"),
                 () => new MailError("busy", "Another mailmcp process is saving a draft. Try again."));
-            var entries = change(Read()).Where(e => DateTimeOffset.UtcNow - e.Created < Keep);
+            var entries = change(Read());
             var temporary = _path + ".new";
             using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
             {
