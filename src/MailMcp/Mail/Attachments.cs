@@ -117,32 +117,96 @@ public sealed class Attachments(Gate gate, Connections connections)
             // A repeated attempt after a lost connection starts with a new file.
             await using var file = DownloadFile.Create(grant.Account.DownloadFolder);
             var folder = (await Folders.OpenMessageAsync(client, reference, Structure, token)).Folder;
-            var uid = new UniqueId(reference.UidValidity, reference.Uid);
-            var decoder = DecoderFor(part.ContentTransferEncoding);
-            for (var offset = 0L; ;)
-            {
-                using var chunk = new MemoryStream();
-                await using (var stream = await folder.GetStreamAsync(uid, Parts.Section(part), offset, ChunkBytes, token))
-                {
-                    await stream.CopyToAsync(chunk, token);
-                }
-
-                var length = (int)chunk.Length;
-                var output = new byte[decoder.EstimateOutputLength(length)];
-                file.Write(output.AsSpan(0, decoder.Decode(chunk.GetBuffer(), 0, length, output)));
-                offset += length;
-                if (length == 0 && offset < part.Octets)
-                {
-                    throw new MailError("incomplete", "The mail server delivered only a part of the attachment, so it was not saved. Try again, or save it from the mail program.");
-                }
-
-                if (length == 0 || (length < ChunkBytes && offset >= part.Octets))
-                {
-                    return file.Finish(name, extension);
-                }
-            }
+            await CopyPartAsync(folder, new UniqueId(reference.UidValidity, reference.Uid), part, data => file.Write(data.Span), token);
+            return file.Finish(name, extension);
         }, ct, files: true);
     }
+
+    private static async Task CopyPartAsync(
+        IMailFolder folder, UniqueId uid, BodyPartBasic part, Action<ReadOnlyMemory<byte>> write, CancellationToken ct)
+    {
+        var decoder = DecoderFor(part.ContentTransferEncoding);
+        for (var offset = 0L; ;)
+        {
+            using var chunk = new MemoryStream();
+            await using (var stream = await folder.GetStreamAsync(uid, Parts.Section(part), offset, ChunkBytes, ct))
+            {
+                await stream.CopyToAsync(chunk, ct);
+            }
+
+            var length = (int)chunk.Length;
+            var output = new byte[decoder.EstimateOutputLength(length)];
+            write(output.AsMemory(0, decoder.Decode(chunk.GetBuffer(), 0, length, output)));
+            offset += length;
+            if (length == 0 && offset < part.Octets)
+            {
+                throw new MailError("incomplete", "The mail server delivered only a part of an attachment, so it was not used. Try again, or use the mail program.");
+            }
+
+            if (length == 0 || (length < ChunkBytes && offset >= part.Octets))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fetches the attachments of an email that is being forwarded. They go from the mailbox to a draft in the same
+    /// mailbox and never to the disk.
+    /// </summary>
+    /// <param name="room">How many bytes the draft has left.</param>
+    /// <returns>The files, and how many programs and embedded images were left out.</returns>
+    public Task<(IReadOnlyList<DraftFile> Files, int Programs, int Embedded)> FetchAsync(
+        MessageRef reference, Grant grant, long room, CancellationToken ct) =>
+        connections.RunAsync(grant, async (client, token) =>
+        {
+            var (folder, summary) = await Folders.OpenMessageAsync(client, reference, Structure, token);
+            var all = Parts.Attachments(summary).ToList();
+            var wanted = all.Where(a => !a.Inline).ToList();
+            if (wanted.Count > MaxFiles || wanted.Sum(a => a.Size) > room * 11 / 10)
+            {
+                throw wanted.Count > MaxFiles ? new MailError("too_large", $"The email has more than {MaxFiles} attachments. The user can forward it from their mail program.") : Outbox.TooLarge();
+            }
+
+            var files = new List<DraftFile>();
+            var left = room;
+            foreach (var attachment in wanted)
+            {
+                string extension;
+                try
+                {
+                    extension = FileNames.SafeExtension(attachment.Name, attachment.Type);
+                }
+                catch (MailError)
+                {
+                    continue;
+                }
+
+                using var content = new MemoryStream();
+                var part = summary.BodyParts.First(p => Parts.Number(p) == attachment.Part);
+                await CopyPartAsync(folder, new UniqueId(reference.UidValidity, reference.Uid), part, data =>
+                {
+                    if (content.Length + data.Length > left)
+                    {
+                        throw Outbox.TooLarge();
+                    }
+
+                    content.Write(data.Span);
+                }, token);
+
+                var bytes = content.ToArray();
+                if (bytes.AsSpan().StartsWith("MZ"u8))
+                {
+                    continue;
+                }
+
+                left -= bytes.Length;
+                files.Add(new DraftFile(
+                    FileNames.ForRecipient(attachment.Name) ?? $"attachment-{attachment.Part}.{extension}", attachment.Type, bytes, FromOriginal: true));
+            }
+
+            return ((IReadOnlyList<DraftFile>)files, wanted.Count - files.Count, all.Count - wanted.Count);
+        }, ct, files: true);
 
     private static IMimeDecoder DecoderFor(string? transferEncoding)
     {

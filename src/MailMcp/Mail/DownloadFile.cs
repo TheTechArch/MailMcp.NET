@@ -64,6 +64,20 @@ internal static class FileNames
 
     private static MailError Program() => new("type_refused", "Programs and scripts are not saved. The user can open the message in their mail program.");
 
+    /// <summary>The sender's own name for a forwarded file, made harmless. Null when nothing is left of it.</summary>
+    public static string? ForRecipient(string? name)
+    {
+        var clean = Content.TextExtractor.RemoveInvisible((name ?? "").ReplaceLineEndings(" "), out _);
+        clean = new string([.. clean.Select(c => char.IsControl(c) || "\\/:*?\"<>|".Contains(c) ? '_' : c)]).Trim(' ', '.');
+        if (clean.Length > 150)
+        {
+            // The end is kept, because it tells the type. Characters that take two positions are not split.
+            clean = clean[..(char.IsHighSurrogate(clean[99]) ? 99 : 100)] + "_" + clean[(char.IsLowSurrogate(clean[^40]) ? ^39 : ^40)..];
+        }
+
+        return clean.Length == 0 ? null : clean;
+    }
+
     /// <summary>The digest keeps equal numbers from different folders and accounts apart.</summary>
     public static string For(MessageRef reference, string part, DateTimeOffset received)
     {

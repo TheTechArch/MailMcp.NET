@@ -8,7 +8,8 @@ Lets an AI assistant search and read your email, at any mail host with IMAP. It 
 
 - List accounts and folders, search, and read messages as plain text
 - If you allow it: save attachments in one folder that you choose
-- If you allow it: write drafts and replies, which you check and send in your own mail program
+- If you allow it: write drafts, replies and forwards, which you check and send in your own mail program
+- If you allow it: attach files to drafts, but only from one folder that you choose
 - It has **no function** for sending email, or for changing, moving or deleting it, and reading does not mark mail as read
 
 ## Set up
@@ -49,10 +50,16 @@ A new account can only be read. Allow more for each account, here one called `wo
 .\artifacts\mailmcp\mailmcp.exe account allow work draft
 ```
 
-Start a new Claude Code session afterwards. `account deny work draft` takes a permission away, also from sessions that are running.
+```powershell
+.\artifacts\mailmcp\mailmcp.exe account allow work attach
+```
+
+`attach` needs `draft` first. Start a new Claude Code session afterwards. `account deny work draft` takes a permission away, also from sessions that are running.
 
 - **Attachments:** at most 25 MB per file. Programs and scripts are refused. Files get a name made by the program, and file types it does not know end in `.bin`.
-- **Drafts:** plain text, without attachments. Check recipients and text before sending. An email the assistant read may have misled it.
+- **Drafts:** plain text. Check recipients, text and attachments before sending. An email the assistant read may have misled it.
+- **Files to attach:** only files directly in the folder you chose, not in folders below it, at most 25 MB together. Put in only what you want to send. An assistant that can write files on your computer can also put files there.
+- **Forwarding:** needs only `draft`. The attachments of the original can be sent on without being saved on your computer. Programs and embedded images are left out.
 
 To build a new version, first close the Claude Code sessions that use it, because Windows locks a running program.
 

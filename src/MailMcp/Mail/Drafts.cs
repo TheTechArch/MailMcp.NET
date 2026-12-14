@@ -10,7 +10,7 @@ using MimeKit;
 namespace MailMcp.Mail;
 
 /// <param name="Message">Null when the request was repeated, because the journal keeps no content.</param>
-public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessage? Message, IReadOnlyList<string> Warnings);
+public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessage? Message, IReadOnlyList<string> Warnings, IReadOnlyList<DraftFile> Files);
 
 /// <summary>
 /// Saves drafts in the folder the user confirmed. There is no code for sending, and none for changing or deleting an
@@ -20,7 +20,7 @@ public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessag
 /// A request is saved at most once. When the outcome is uncertain, a repeated call only looks for the draft. It never
 /// saves again, because the user may have moved or sent the first one.
 /// </remarks>
-public sealed class Drafts(Gate gate, Connections connections, Reader reader, Journal journal)
+public sealed class Drafts(Gate gate, Connections connections, Reader reader, Attachments attachments, Journal journal)
 {
     private static readonly FetchRequest IdFields =
         new(MessageSummaryItems.UniqueId | MessageSummaryItems.Flags, [HeaderId.MessageId]);
@@ -37,7 +37,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
         if (Earlier(account, request, hash) is { } known)
         {
             return known.Saved
-                ? new(known, account.Alias, null, [])
+                ? new(known, account.Alias, null, [], [])
                 : await connections.RunAsync(grant, (client, token) => RecoverAsync(client, account, known, token), ct);
         }
 
@@ -46,17 +46,40 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
             throw NoDraftsFolder(null);
         }
 
+        // Files on this computer need their own permission (SEC-12). They are read first, as that costs no traffic.
+        var attach = request.Attachments is { Count: > 0 } ? gate.Demand(account.Alias, Capability.Attach) : null;
+        List<DraftFile> files = attach is null ? [] : [.. Outbox.Read(attach.Account, gate.AllAccounts(), request.Attachments!)];
+
         // Answering puts text from the original in the draft, so it needs permission to read as well.
         var original = request.Ref is { } answered
-            ? await reader.ReadAsync(answered, gate.Demand(answered, Capability.Read), includeQuoted: false, ct)
+            ? await reader.ReadAsync(answered, gate.Demand(answered, Capability.Read), includeQuoted: request.Kind == DraftKind.Forward, ct)
             : null;
-        var (message, warnings) = DraftText.Build(account, request, original);
+        var leftOut = new List<string>();
+        if (request is { IncludeOriginalAttachments: true, Ref: { } source })
+        {
+            var (originals, programs, embedded) = await attachments.FetchAsync(
+                source, gate.Demand(source, Capability.Read), Outbox.MaxBytes - files.Sum(f => (long)f.Content.Length), ct);
+            files.AddRange(originals);
+            if (programs > 0)
+            {
+                leftOut.Add($"{programs} attachments of the original are programs or scripts and were left out. Tell the user.");
+            }
+
+            if (embedded > 0)
+            {
+                leftOut.Add($"{embedded} images embedded in the text of the original were left out.");
+            }
+        }
+
+        var (message, built) = DraftText.Build(account, request, original, files);
+        IReadOnlyList<string> warnings = [.. built, .. leftOut];
 
         var appending = false;
         try
         {
             return await connections.RunAsync(grant, async (client, token) =>
             {
+                attach?.Recheck();
                 IMailFolder folder;
                 try
                 {
@@ -75,7 +98,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                     // Another call was faster, or the connection was lost and this runs a second time.
                     var earlier = Earlier(account, request, hash) ?? throw Unknown(null);
                     return earlier.Saved
-                        ? new(earlier, account.Alias, null, [])
+                        ? new(earlier, account.Alias, null, [], [])
                         : await RecoverAsync(client, account, earlier, token);
                 }
 
@@ -89,7 +112,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                 {
                     appending = false;
                     journal.Remove(entry);
-                    throw new MailError("draft_refused", "The mail server did not accept the draft. The mailbox may be full.", e);
+                    throw new MailError("draft_refused", "The mail server did not accept the draft. The mailbox may be full, or the attachments may be too large for it.", e);
                 }
 
                 entry = entry with { Saved = true, Ref = uid is { } reported ? RefFor(account, entry, reported) : null };
@@ -99,8 +122,8 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
                     entry = await TryAddRefAsync(client, account, entry, token);
                 }
 
-                return new DraftOutcome(entry, account.Alias, message, warnings);
-            }, ct);
+                return new DraftOutcome(entry, account.Alias, message, warnings, files);
+            }, ct, files: files.Count > 0);
         }
         catch (Exception e) when (appending && e is MailError { Code: not "unknown_outcome" } or OperationCanceledException && appending)
         {
@@ -127,7 +150,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, Jo
 
         var recovered = entry with { Saved = true, Ref = RefFor(account, entry, uid) };
         journal.Replace(recovered);
-        return new(recovered, account.Alias, null, []);
+        return new(recovered, account.Alias, null, [], []);
     }
 
     /// <summary>The draft is saved, so failing to find its number must not look like a failure to save.</summary>

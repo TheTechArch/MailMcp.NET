@@ -30,6 +30,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             address = a.Address,
             capabilities = Names(a, allowed: true),
             notAllowed = Names(a, allowed: false),
+            attachFrom = a.Capabilities.HasFlag(Capability.Attach) ? a.OutboxFolder : null,
         }),
         howToAllow = "The user can allow more in a terminal with: mailmcp account allow <account> <capability>",
     });
@@ -221,23 +222,25 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
     };
 
-    [Description("Save a draft in the user's Drafts folder: a new email, a reply, or a reply to all. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients the draft has.")]
+    [Description("Save a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients and attachments the draft has.")]
     public async Task<CallToolResult> CreateDraft(
         [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
-        [Description("new, reply or reply_all")] string kind,
-        [Description("Plain text. A signature is not added")] string body,
+        [Description("new, reply, reply_all or forward")] string kind,
+        [Description("Plain text. May be empty for forward. A signature is not added")] string body,
         [Description("Account name. For new only")] string? account = null,
-        [Description("The email to answer, copied exactly from a search. For reply and reply_all")] string? @ref = null,
+        [Description("The email to answer or forward, copied exactly from a search. Not for new")] string? @ref = null,
         [Description("Recipients. In a reply, these are added to the ones it already has")] string[]? to = null,
         [Description("Copy recipients")] string[]? cc = null,
-        [Description("Required for new. A reply keeps the original subject if you leave this out")] string? subject = null,
-        [Description("Put the original text below a reply, as mail programs do")] bool quoteOriginal = true,
+        [Description("Required for new. Otherwise the original subject is kept if you leave this out")] string? subject = null,
+        [Description("Put the original text below, as mail programs do")] bool quoteOriginal = true,
+        [Description("Names of files to attach, such as prices.pdf. They must be in the folder shown as attachFrom by mail_list_accounts")] string[]? attachments = null,
+        [Description("For forward: also send on the attachments of the original")] bool includeOriginalAttachments = false,
         CancellationToken ct = default)
     {
-        DraftKind? parsed = kind switch { "new" => DraftKind.New, "reply" => DraftKind.Reply, "reply_all" => DraftKind.ReplyAll, _ => null };
+        DraftKind? parsed = kind switch { "new" => DraftKind.New, "reply" => DraftKind.Reply, "reply_all" => DraftKind.ReplyAll, "forward" => DraftKind.Forward, _ => null };
         if (parsed is not { } draftKind)
         {
-            throw MailError.InvalidArgument("kind must be new, reply or reply_all.");
+            throw MailError.InvalidArgument("kind must be new, reply, reply_all or forward.");
         }
 
         if (requestId is not { Length: >= 8 and <= 64 } || !requestId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
@@ -247,19 +250,30 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
 
         if (draftKind == DraftKind.New ? account is null || @ref is not null || subject is null : @ref is null || account is not null)
         {
-            throw MailError.InvalidArgument("new needs account and subject. reply and reply_all need ref, and no account.");
+            throw MailError.InvalidArgument("new needs account and subject. The others need ref, and no account.");
         }
 
-        if (string.IsNullOrWhiteSpace(body) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
+        if (draftKind != DraftKind.Forward ? includeOriginalAttachments : !quoteOriginal && !includeOriginalAttachments)
+        {
+            throw MailError.InvalidArgument("includeOriginalAttachments is only for forward. A forward needs the original text, its attachments, or both.");
+        }
+
+        if (attachments is { Length: > Outbox.MaxFiles } || attachments?.Any(string.IsNullOrWhiteSpace) == true)
+        {
+            throw MailError.InvalidArgument($"attachments must be at most {Outbox.MaxFiles} file names.");
+        }
+
+        if (body is null || (string.IsNullOrWhiteSpace(body) && draftKind != DraftKind.Forward) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
         {
             throw MailError.InvalidArgument("body must be plain text of at most 100000 characters.");
         }
 
-        var drafts = new Drafts(gate, connections, _reader, journal);
+        var drafts = new Drafts(gate, connections, _reader, _attachments, journal);
         var outcome = await drafts.CreateAsync(new DraftRequest
         {
             RequestId = requestId, Kind = draftKind, Account = account, Ref = @ref is null ? null : MessageRef.Parse(@ref),
             To = to ?? [], Cc = cc ?? [], Subject = Term(subject, nameof(subject)), Body = body, QuoteOriginal = quoteOriginal,
+            Attachments = attachments is { Length: > 0 } ? attachments : null, IncludeOriginalAttachments = includeOriginalAttachments,
         }, ct);
 
         var message = outcome.Message;
@@ -276,6 +290,8 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
                 to = People(message.To),
                 cc = People(message.Cc),
                 subject = Line(message.Subject ?? "", 300),
+                attachments = outcome.Files.Count == 0 ? null
+                    : outcome.Files.Select(f => new { name = Line(f.Name, 150), size = f.Content.Length, from = f.FromOriginal ? "original email" : "folder" }),
             },
         });
     }

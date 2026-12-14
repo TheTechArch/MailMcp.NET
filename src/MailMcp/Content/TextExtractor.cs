@@ -62,6 +62,8 @@ public static class TextExtractor
         return new ExtractedText(text, cut, quotedRemoved, hidden, invisible, unknownCharset);
     }
 
+    public static bool HasQuoted(string text) => RemoveQuoted(text).Item2;
+
     private static (Encoding, bool Unknown) EncodingFor(string? charset)
     {
         if (string.IsNullOrWhiteSpace(charset) || charset.Equals("us-ascii", StringComparison.OrdinalIgnoreCase))
