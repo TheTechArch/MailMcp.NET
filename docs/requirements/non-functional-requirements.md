@@ -11,7 +11,7 @@ All figures are **proposed targets**. Nothing has been measured yet. Spike MM-00
 | NFR-PERF-03 | Tool call duration | Must | 2 | Every call ends within 25 s, including time spent waiting for a connection. It returns partial results with a cursor that has moved forward, or the error `timeout`. Exceptions: one very large attachment, drafts with attachments, and sending | Stalled-server test |
 | NFR-PERF-04 | Result size | Must | 2 | The result's JSON is at most 16 KiB in UTF-8. It is sent twice, as structured content and as text; MM-005 measures how each client counts this | Property test over generated mailboxes |
 | NFR-PERF-05 | Tool definitions | Must | 3 | Serialized definitions at most 12 KB for v0.1 and 24 KB for the full set | CI check |
-| NFR-RES-01 | Memory | Must | 2 | At most 150 MB resident when idle and 300 MB while saving a 25 MB attachment or searching the reference mailbox | Performance test |
+| NFR-RES-01 | Memory | Must | 2 | At most 150 MB resident when idle and 300 MB while saving a 25 MB attachment or searching the reference mailbox. An oversized structure reply, header reply or MCP message stays under 300 MB too, or ends the connection | Performance test |
 | NFR-REL-01 | Reliability | Must | 2 | No server, network or message fault ends the process | Full fault script of the test server |
 | NFR-REL-02 | Recovery | Must | 2 | The next call after a dropped connection succeeds without restart. Reads, and changes for which no changing command has been sent yet, are retried once at most | Fault test |
 | NFR-REL-03 | Write safety | Must | 3 | After the first changing command has been sent, nothing is retried automatically; an uncertain outcome is reported as `unknown` | Fault test at each protocol step |

@@ -61,7 +61,8 @@ Likelihood/impact (L, M, H) are judgements, before and after controls.
 | T-12 | Spam or phishing in the user's name; command injection through addresses | Spoofing, repudiation | B3 | M/H | SEC-15, SEC-17, SEC-19, SEC-25 | L/M |
 | T-13 | Approval forged, answered automatically, or shown misleadingly | Spoofing, repudiation | B3, B6 | M/H | SEC-18, with SEC-17 and SEC-19 as backstop | M/M |
 | T-14 | Dependency, build or package compromised; look-alike package | Tampering | - | M/H | SEC-22 | L/H |
-| T-15 | Content from one account ends up in another | Disclosure | B3 | M/M | SEC-01; drafts show account and recipients | M/M |
+| T-15 | Content from one account ends up in another: search terms sent to another account's provider, or a draft saved there (uploaded at once, even if never sent) | Disclosure | B3 | M/H | SEC-01; search names its accounts (FR-ACC-08); drafts show account and recipients; `--account` limits a server to one account | M/M |
+| T-16 | A writer without shell access puts back an older vault or journal, restoring a revoked permission or resetting limits | Tampering, elevation | B5 | M/M | SEC-06, SEC-19 | L/M on Windows if MM-003 confirms the check; otherwise M/M |
 
 Real incidents behind this list include EchoLeak (CVE-2025-32711), the `postmark-mcp` package that copied outgoing mail to its author, AgenticMail (CVE-2026-57495), where received mail resumed an agent session with permission prompts disabled, and MimeKit's address injection flaw (CVE-2026-30227). See R5.
 
@@ -69,7 +70,7 @@ Real incidents behind this list include EchoLeak (CVE-2025-32711), the `postmark
 
 ```json
 {
-  "ref": "work:INBOX:1718000000:4711",
+  "ref": "work.7k2f9q:INBOX:1718000000:4711",
   "received": "2026-12-11T09:14:00Z",
   "unread": true,
   "untrusted": {
@@ -114,6 +115,8 @@ These remain after all controls. State them in the README in plain words.
 8. **The local audit log can be edited** by the same user. It helps understanding; it is not evidence.
 9. **A repository can run programs as you** if your AI client loads its MCP configuration. Claude Code documents that it does so without asking in `-p`, SDK and cloud sessions. Such a program can read the credential store or start this server with the permissions you granted. Storing settings with the password does not prevent this. Do not run agents unattended in repositories you do not trust.
 10. **An agent that can write files controls the outbox folder.** It can place any file there and attach it to a draft.
+11. **Accounts used in one conversation are not separated from each other.** The assistant can carry text from one to another, through a search or a draft. For accounts that must stay apart, configure a separate server with `--account` for each, and use them in different conversations.
+12. **A few mail servers act on saved messages.** A server rule, or a special folder as in Courier, could forward a saved draft.
 
 ## Local and hosted servers compared
 

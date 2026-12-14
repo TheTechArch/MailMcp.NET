@@ -43,18 +43,20 @@ Evidence for the tools: [R3 §5](../discovery/research/03-email.md). Server capa
 | Area | Cases |
 |---|---|
 | TLS | STARTTLS missing; extra plaintext after STARTTLS; expired, self-signed and wrong-name certificates; pinned certificate changed |
-| Vault | Process killed while saving; two commands at once; save refused; unreadable record |
-| Drafts | No UID returned; message rewritten by the server; killed between saving and journal; edited or deleted by a person |
+| Vault | Process killed while saving; two commands at once; save refused; unreadable record; older copy put back; account removed while two servers run |
+| Drafts | No UID returned; message rewritten by the server; killed between saving and journal; answer lost after saving; edited or deleted by a person |
 | Sign-in | Wrong password; expired token; IMAP disabled; too many connections |
 | Folder | UIDVALIDITY changed between calls and within a page; message removed by another client; unsolicited updates |
 | Extensions | No MOVE; no UIDPLUS; neither; new reference missing; MOVE that partly succeeds and then reports failure; disconnect after each of COPY, STORE and UID EXPUNGE |
 | Search | Never finishes within the time limit; `BADCHARSET (US-ASCII)`; one folder fails on the first page; capped folder view; messages marked deleted |
 | Idle connection | Dead before, and dropped after, the first changing command |
 | Transport | Stall; disconnect during FETCH, STORE, MOVE and APPEND; cancelled write; several calls at once |
-| Content | Envelope value over 4 KB; broken structure; charset refused; depth over 50; 10,000 parts; size reported falsely |
-| Sending | Refusal before data; 4xx and 5xx after data; disconnect before the final reply; reply after 3 minutes; process killed while sending |
+| Content | Envelope value over 4 KB; broken structure; charset refused; depth over 50; 10,000 parts; size reported falsely; oversized structure, header and MCP message |
+| Sending | Refusal before data; 4xx and 5xx after data; disconnect before the final reply; reply after 3 minutes; process killed while sending; similar copy already in Sent |
 
 ## Security tests
+
+**Accounts.** With two providers, record which one receives each search and each draft.
 
 **Permissions.** Every tool is called with every combination of the six capabilities. A refused call must leave an empty transcript. New tools join the matrix automatically, and the build fails if a tool has no declared capability.
 

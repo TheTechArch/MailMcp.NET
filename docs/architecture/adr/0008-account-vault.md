@@ -6,7 +6,7 @@ Status: Proposed · Date: 2026-12-14
 
 **Decision.** Address, TLS settings, user name, secret, identities, capabilities, allowlist and folders form one record in the operating system's credential store. There is no configuration file.
 
-Storage rules: one lock across processes around every read-change-write; every save is read back and compared; an unreadable record is an error, never an empty vault; on Windows our own small DPAPI adapter writes to a temporary file, replaces atomically and keeps one backup. For macOS and Linux, MSAL Extensions' `Storage` class is the first candidate, to be confirmed by spike MM-003.
+Storage rules: one lock across processes around every read-change-write; every save is read back and compared; an unreadable record is an error, never an empty vault; on Windows our own small DPAPI adapter writes to a temporary file, replaces atomically and keeps one backup. Each save raises a generation number, also kept in the user's registry on Windows; an older vault is refused unless the user restores it by command. Running servers check the number before each mail operation, so a revoked permission stops working without a restart. For macOS and Linux, MSAL Extensions' `Storage` class is the first candidate, to be confirmed by spike MM-003.
 
 **Alternatives.** MSAL `Storage` on all platforms (see consequences); a JSON file plus the secret in the store (usual, but open to redirection); the same with a signature (more complex, and the key is readable by the same user); an own encrypted file.
 
@@ -14,6 +14,7 @@ Storage rules: one lock across processes around every read-change-write; every s
 - Nobody edits JSON, and nothing sensitive can be committed by accident.
 - Settings cannot be managed with ordinary file tools; `account show` compensates.
 - It gives no protection from programs of the same user. That includes a repository whose MCP configuration starts a program of its own. On Linux, a changed session-bus address could also present a forged record; MM-003 checks whether the standard address can be enforced.
+- Without the generation check, anyone able to write files could put back an older vault and with it a revoked permission. On macOS and Linux this remains possible until MM-003 shows a way to prevent it.
 - Reading the MSAL source showed no cross-process lock, direct overwriting on Windows, and write failures that are only logged. Hence the storage rules above.
 
 **Reconsider when** MM-003 shows that a platform store cannot hold the record reliably.

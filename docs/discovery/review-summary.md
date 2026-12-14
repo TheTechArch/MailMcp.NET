@@ -27,6 +27,33 @@ They reported 60 findings. All but one led to a change.
 
 **A secret launch ID per client.** It was proposed so that a repository could not start the server with the user's permissions. A repository that can start our program can start any program and read the same store, so the added complexity would give a false sense of safety. Reason recorded in the [security requirements](../requirements/security-requirements.md#considered-and-not-adopted).
 
+## Fourth review: Codex
+
+The three reviewers were Claude agents, like the authors. Codex CLI (model `gpt-6.2-astra`, read-only) therefore reviewed the set on the same day and reported 20 findings. We checked them against these documents and, for the main technical claims, the cited sources. We judged 13 valid, 6 partly valid or already partly covered, and 1 a matter of strategy. Nothing was tested against a live server.
+
+| # | Finding | Result |
+|---|---|---|
+| 1 | Saving a draft can send it on unusual servers | `sent: false` removed; Drafts folder must be confirmed; residual risk 12 |
+| 2 | An older vault or journal can be put back | Generation number; claim in SEC-06 narrowed; T-16 |
+| 3 | Search sends its terms to every account by default | Accounts must be named; residual risk 11 |
+| 4 | Revoked permissions last until restart | Checked before each mail operation |
+| 5 | A reused alias can make an old reference name another message | Random account tag in references |
+| 6 | Memory limits apply too late | Limits before parsing; Q-14 and the spikes measure it |
+| 7 | A lost answer leads to a second draft | `requestId`; FR-COMP-14 |
+| 8 | Authentication verdict cannot be trusted | Left out of v0.1. The documents already warned about forgery, but not about messages added over IMAP |
+| 9 | "Unattended sending is impossible" was wrong | ADR-0009 and D-07 corrected |
+| 10 | A copy in Sent does not prove submission | State stays `unknown`; the copy is only a hint |
+| 11 | Approved hash not tied to what MailKit sends | Transport form fixed before approval; SEC-18 |
+| 12 | Decision to build comes before the evidence | Conversations and a question to Adjutant come before D-02; pilot before v0.1. The lean towards a new project stays |
+| 13 | Exact text length conflicts with partial reading | Length optional, processing limit stated |
+| 14 | Promised search order cannot be kept across folders | Described as approximate |
+| 15 | Conversations hid messages with the same Message-ID | Shown and marked. References were already kept |
+| 16 | Attachment names collide | Digest in the name |
+| 17 | Move rules mix an IMAP rule with a MailKit limit | Clarified; the refusal itself was already justified |
+| 18 | Causes of a failed sign-in cannot always be told apart | `auth_required` with possible causes |
+| 19 | Codex test needs separate measurements | MM-005 extended; most facts were already recorded |
+| 20 | Linking a Claude skill does not register it in Codex | Ordinary runbooks instead |
+
 ## Still unresolved
 
-Reasoned from source code and awaiting a test: behaviour of the macOS Keychain (Q-03), a rejected MailKit command running later (Q-04), over-long values (Q-05), Yahoo's folder limit (Q-13), clients reading saved files (A-09), and a forged credential service on Linux (MM-003).
+Reasoned from source code and awaiting a test: behaviour of the macOS Keychain (Q-03), a rejected MailKit command running later (Q-04), over-long values (Q-05), Yahoo's folder limit (Q-13), clients reading saved files (A-09), and a forged credential service on Linux and protection against older vaults (MM-003), and memory limits before parsing (Q-14).

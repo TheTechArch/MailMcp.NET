@@ -46,6 +46,8 @@ Why together: an agent that may edit files but not run commands could otherwise 
 
 **Limit of this protection:** it does not stop a program that can call the credential store, or a repository whose MCP configuration starts a program of its own choice. See [residual risks](threat-model.md#residual-risks).
 
+**Older copies.** An older vault file is still validly encrypted, so putting it back could restore a revoked permission or a removed password. Each save therefore increases a generation number. On Windows the latest number is also kept in the user's registry, outside ordinary files, and an older vault is refused; using the backup requires a command by the user. For macOS and Linux, MM-003 examines whether the same is possible. Until then this protection is not claimed there.
+
 There is therefore **no configuration file to edit**. `mailmcp account show` displays the settings without secrets.
 
 ## Where it is stored

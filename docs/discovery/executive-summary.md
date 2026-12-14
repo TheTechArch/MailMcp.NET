@@ -45,7 +45,7 @@ One .NET 10 executable: command-line program and MCP server over stdio. One proj
 |---|---|
 | The name is taken in several places | Rename before publishing |
 | Google's rule for AI tools, effective 2027-02-01, may cover IMAP | No Gmail promise until clarified |
-| Demand is assumed, not shown, and providers are launching their own servers | Talk to 5 to 10 possible users during phase 1 |
+| Demand is assumed, not shown, and providers are launching their own servers | Talk to 5 to 10 possible users before deciding on a new project |
 | Microsoft 365 usually needs an administrator | Later phase, with a guide |
 | macOS Keychain with an unsigned .NET program | Early spike |
 | MailKit 5 is five weeks old and behaves differently from its FAQ under parallel use | Early spike, own locking |
@@ -66,11 +66,11 @@ NuGet tool, GitHub Releases and an entry in the MCP registry for v0.1. Claude De
 | ID | Decision | Recommendation |
 |---|---|---|
 | D-01 | Name | Rename; first candidate MailLatch |
-| D-02 | New project or contribute to an existing one | New project |
-| D-03 | Scope of v0.1 | Reading, attachments and drafts |
+| D-02 | New project or contribute to an existing one | Wait briefly: user conversations and a question to Adjutant first |
+| D-03 | Scope of v0.1 | Pilot reading first; then attachments and drafts |
 | D-04 | Licence | Apache-2.0 |
-| D-05 | Security base, including its stated limits | Accept |
-| D-06 | Technical base | Accept |
+| D-05 | Security base, including its stated limits | Accept as revised |
+| D-06 | Technical base | Accept as revised, provisional until the spikes are done |
 
 D-07, whether sending always needs approval, can wait until phase 6. Details and later decisions: [decision register](../planning/decision-register.md).
 
@@ -80,9 +80,9 @@ The ones with the most influence: whether Google's rule covers IMAP (Q-01), how 
 
 ## 11. Next steps
 
-1. Decide D-01 to D-06.
-2. Check the chosen name for domains and trademarks, and ask Google about Q-01.
-3. Start phase 1: repository foundation with a separate GitHub identity for AI agents, user conversations, and three spikes. Their results may change the ADRs, so accept ADR-0004, ADR-0005 and ADR-0008 provisionally.
+1. Talk to 5 to 10 possible users and ask Adjutant about a truly read-only permission.
+2. Decide D-01 to D-06, check the chosen name for domains and trademarks, and ask Google about Q-01.
+3. Start phase 1: repository foundation with a separate GitHub identity for AI agents, and three spikes. Their results may change the ADRs, so accept ADR-0004, ADR-0005 and ADR-0008 provisionally.
 4. Return to the owner with the results before building the reading tools.
 
-Three independent reviews led to substantial corrections; see the [review summary](review-summary.md).
+Three independent reviews, and a fourth by Codex, led to substantial corrections; see the [review summary](review-summary.md).

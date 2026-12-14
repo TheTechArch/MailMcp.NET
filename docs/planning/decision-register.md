@@ -7,17 +7,17 @@ All decisions are **open** until the owner fills in the last column. Architectur
 | ID | Question | Recommendation | Alternatives | If postponed | Decision |
 |---|---|---|---|---|---|
 | **D-01** | Which name? | Rename. First candidate **MailLatch**, subject to a domain and trademark check | MailLantern, MailPostern, or keep `MailMcp.NET` with another command | Nothing can be published; renaming later breaks users | |
-| **D-02** | New project or contribution to an existing one? | New project | Contribute to Adjutant, build on Postfach. Note that Fastmail also has its own MCP server ([market](../discovery/market-analysis.md)) | - | |
-| **D-03** | Scope of v0.1? | Read, save attachments, **drafts**; no organizing and no sending ([MVP](mvp-definition.md)) | Read-only; or include organizing | Phase 1 can start | |
+| **D-02** | New project or contribution to an existing one? | **Wait briefly.** First talk to 5 to 10 possible users (MM-013) and ask Adjutant about a read permission without delete and move (MM-014). We still lean towards a new project if the showcase matters | Decide now; contribute to Adjutant, build on Postfach. Note that Fastmail also has its own MCP server ([market](../discovery/market-analysis.md)) | Everything after MM-014 waits | |
+| **D-03** | Scope of v0.1? | Pilot search and reading with one provider and one client first; release v0.1 with attachments and **drafts** too, if the conversations confirm the need. No organizing and no sending ([MVP](mvp-definition.md)) | Read-only; or include organizing | Phase 1 can start | |
 | **D-04** | Licence? | Apache-2.0 ([ADR-0013](../architecture/adr/0013-apache-licence.md)) | MIT | No outside contributions | |
-| **D-05** | Security base: local stdio, read-only default, six permissions, settings stored with the secret? | Accept ADR-0001, ADR-0007, ADR-0008 | Configuration file; ordered levels | Blocks MM-007 and MM-008 | |
-| **D-06** | Technical base: .NET 10, one project, MailKit, MCP SDK 2.x, references, connections, no local mail copy? | Accept ADR-0002 to ADR-0006, ADR-0010, ADR-0012 | See ADRs | Blocks MM-002 | |
+| **D-05** | Security base: local stdio, read-only default, six permissions, settings stored with the secret? | Accept ADR-0001, ADR-0007, ADR-0008 as revised: searches name their accounts, permissions can be revoked without a restart, older vaults are refused where possible | Configuration file; ordered levels | Blocks MM-007 and MM-008 | |
+| **D-06** | Technical base: .NET 10, one project, MailKit, MCP SDK 2.x, references, connections, no local mail copy? | Accept ADR-0002 to ADR-0006, ADR-0010, ADR-0012 as revised (account tag in references). Provisional until the spikes have measured memory limits | See ADRs | Blocks MM-002 | |
 
 ## Needed later
 
 | ID | Question | Recommendation | Needed by | Decision |
 |---|---|---|---|---|
-| **D-07** | Sending: always with approval, never unattended? | Yes ([ADR-0009](../architecture/adr/0009-draft-first-sending.md)). Affects how the product is described, so an early opinion helps | Phase 6 | |
+| **D-07** | Sending: require an acceptance reported by the AI client, knowing that it may not come from a person? | Yes, with allowlist and limits. If a person must be guaranteed, keep sending by hand ([ADR-0009](../architecture/adr/0009-draft-first-sending.md)). Affects how the product is described, so an early opinion helps | Phase 6 | |
 | **D-08** | Position on Gmail? | No support claim until Google's rule is clarified; ask Google now ([ADR-0011](../architecture/adr/0011-authentication-strategy.md)) | v0.1 documentation | |
 | **D-09** | Register a Microsoft client ID in your name or an organization's? It needs a tenant and an Azure account | Yes, preferably for an organization | Phase 5 | |
 | **D-10** | Organizing or OAuth first after v0.1? | Organizing, unless users ask for Outlook.com | End of phase 3 | |
@@ -31,7 +31,8 @@ Approving D-03 and D-05 also means accepting these:
 
 1. The server does not protect against an agent with shell access as the same user, or against a repository whose MCP configuration your AI client runs.
 2. A read-only account does not stop leaks through the agent's other tools.
-3. The first release does not serve Outlook.com or Microsoft 365, and does not promote Gmail.
+3. Accounts used in one conversation are not separated from each other, and on macOS and Linux an older vault may be restorable.
+4. The first release does not serve Outlook.com or Microsoft 365, and does not promote Gmail.
 
 ## History
 
@@ -39,3 +40,4 @@ Approving D-03 and D-05 also means accepting these:
 |---|---|
 | 2026-12-14 | First version, all decisions open |
 | 2026-12-14 | Revised after three independent reviews ([summary](../discovery/review-summary.md)) |
+| 2026-12-14 | Recommendations for D-02, D-03, D-05, D-06 and D-07 changed after a review by Codex ([summary](../discovery/review-summary.md#fourth-review-codex)). The owner approved updating the documents, not the decisions |

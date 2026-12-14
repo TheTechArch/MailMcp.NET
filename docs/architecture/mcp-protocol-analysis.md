@@ -42,12 +42,12 @@ The current version is **2026-07-28**, which breaks with earlier ones:
 | Can be answered without a person | **Yes, by hooks** | - | **Yes, for empty forms in full-access mode** | Cancelled in Autopilot |
 | `readOnlyHint` affects approval | Not documented | Depends on settings | **Yes, skips it in `auto`** | Do not assume |
 | Result limit | 25,000 tokens or 50,000 characters | About 150,000 characters | Varies by model | Copilot CLI: 20 KiB |
-| Call limit | Long | 240 s | 60 s documented, 300 s in source | Copilot CLI: 30 s |
+| Call limit | Long | 240 s | 60 s documented, 300 s in source; MM-005 sets it explicitly | Copilot CLI: 30 s |
 | Configuration | `claude mcp add`, `.mcp.json` | `claude_desktop_config.json`, `.mcpb` | `~/.codex/config.toml` | `~/.copilot/mcp-config.json`, `.mcp.json` |
 
 Cursor and Gemini CLI also run stdio servers. They are expected to work but are not release criteria.
 
-**Design limits:** 16 KiB per result (sent twice, as text and structured content; MM-005 checks how Copilot's limit counts this), 25 s per call, at most 15 tools, full tool names under 64 characters.
+**Design limits:** 16 KiB of JSON per result. It is sent twice, as text and structured content, so the message itself is at least twice that; MM-005 measures message size, what the model sees, and truncation separately. Also 25 s per call, at most 15 tools, full tool names under 64 characters.
 
 ## Can one executable serve all clients?
 

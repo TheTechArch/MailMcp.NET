@@ -85,7 +85,8 @@ sequenceDiagram
 1. At start, only tools that at least one account permits are registered.
 2. At every call, the grant is checked for the specific account. Obtaining a connection requires a grant, so a new tool cannot forget the check.
 3. A read lease opens folders with `EXAMINE` and has no methods that change anything.
-4. Choosing which tools to register belongs to `Tools`, which asks `Policy`; `Policy` knows nothing about MCP.
+4. Before each mail operation the server compares the vault's generation number. If it changed, it loads the vault again and drops connections whose account or permission is gone. MM-003 measures the cost per platform.
+5. Choosing which tools to register belongs to `Tools`, which asks `Policy`; `Policy` knows nothing about MCP.
 
 ## Connections
 
@@ -103,12 +104,12 @@ sequenceDiagram
 |---|---|---|
 | Connection lost while reading, or before the first changing command | Reconnect and retry once | `network` if it fails again |
 | Connection lost after a changing command was sent | No retry; check state where possible | `unknown_outcome` |
-| Wrong or expired credentials | Stop and give the command to run. No repeated attempts, which could lock the account | `auth_required` |
-| IMAP or SMTP disabled by provider | Explain that the password is not the cause | `protocol_disabled` |
+| Sign-in refused | Stop, list the possible causes (password, expired sign-in, protocol switched off) and give the command to run. No repeated attempts, which could lock the account | `auth_required` |
+| Server says explicitly that IMAP or SMTP is disabled | Say so | `protocol_disabled` |
 | Throttling or too many connections | Wait once if the server says for how long and time allows | `throttled` |
 | Certificate or TLS fault | Stop before sending credentials | `tls_failed` |
 | Revocation service unreachable | Stop; explain the account option | `revocation_unavailable` |
-| Folder rebuilt, or message gone | Never substitute | `stale_reference` |
+| Folder rebuilt, message gone, or account registered anew | Never substitute | `stale_reference` |
 | Batch fails partway | Result per message | `partial` |
 | Time used up with some progress | Return what is ready, plus a cursor that has moved forward | `partial` |
 | Time used up without progress | Say how to narrow the request | `timeout` |
@@ -127,9 +128,11 @@ sequenceDiagram
 | Data | Where | Content |
 |---|---|---|
 | Account vault, token cache | OS credential store | See [authentication](authentication-and-credentials.md) |
-| Journal | Per-user data folder found through the OS account, file lock | Drafts (written before saving: `draftId`, Message-ID, folder; then reference and content hash), send states, send and approval counts |
+| Journal | Per-user data folder found through the OS account, file lock | Drafts (written before saving: `requestId`, `draftId`, Message-ID, folder; then reference and content hash), send states, send and approval counts |
 | Audit log | Same folder, size-limited | Metadata only (SEC-14) |
 | Attachments | Download folder | Files the user asked for |
+
+The journal is an ordinary file. Whoever can write files can replace it with an older one and so reset draft records. Before sending is added (MM-071), it needs the same protection against older copies as the vault.
 
 Plain JSON-lines files are sufficient. No database is needed, which also avoids an open Native AOT issue in `Microsoft.Data.Sqlite`.
 

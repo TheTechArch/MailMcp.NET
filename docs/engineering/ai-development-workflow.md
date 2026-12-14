@@ -27,7 +27,7 @@ A repeatable process in which AI agents do most of the work, and a person can se
 | `AGENTS.md` | 60 to 120 lines, written by hand: build and test commands, the rules below, where to look. Read by Codex, Copilot and newer Claude Code versions |
 | `CLAUDE.md` | One line: `@AGENTS.md` |
 | `.github/copilot-instructions.md` | Not created unless a Copilot surface proves to ignore `AGENTS.md` |
-| Skills | Only for repeated procedures, first the release and the provider checklist. No single folder is documented for both Claude Code and Codex, so start with `.claude/skills` and link from `AGENTS.md` |
+| Skills | Only for repeated procedures, first the release and the provider checklist. No single folder is documented for both Claude Code and Codex, and a link in `AGENTS.md` does not make a Claude skill appear in Codex. So write them as ordinary runbooks under `docs/` and link them from `AGENTS.md`. Add real skills later only if each client is shown to find them |
 
 Proposed core rules for `AGENTS.md`:
 

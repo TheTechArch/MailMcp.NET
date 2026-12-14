@@ -67,7 +67,7 @@ sequenceDiagram
 2. Unread messages are still unread afterwards.
 3. Saved files are in the configured folder, with safe names.
 4. The draft is threaded under the original message.
-5. Nothing has been sent.
+5. The server has submitted no message; the draft is in the confirmed Drafts folder.
 
 **Limits to state openly.** The server does not read PDFs or images; the AI client does that with the saved file. Whether every client can is an open assumption ([A-09](assumptions-and-open-questions.md)). Links to press portals are returned as text and never opened by the server.
 

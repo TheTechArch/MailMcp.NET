@@ -6,7 +6,7 @@ Decisions for the owner are in the [decision register](../planning/decision-regi
 
 | ID | Assumption | If wrong | How to check |
 |---|---|---|---|
-| A-01 | The personas reflect real demand | We build for the wrong user | MM-013: talk to 5 to 10 people during phase 1, before the reading tools are built |
+| A-01 | The personas reflect real demand | We build for the wrong user | MM-013: talk to 5 to 10 people before D-02 is decided |
 | A-02 | Users outside Gmail and Microsoft 365 are a large enough audience | Low adoption | Provider question in the issue template |
 | A-03 | The first users can create an app password | Onboarding fails | Observe three first-time setups |
 | A-04 | The maintainer works alone with AI agents, without a fixed deadline | The plan is too heavy or too light | Owner confirms |
@@ -43,5 +43,6 @@ Decisions for the owner are in the [decision register](../planning/decision-regi
 | Q-09 | How does each provider match search text: substring or whole word? | Search guidance for the assistant | Manual provider tests | MM-046 |
 | Q-10 | Is a Norwegian sole proprietorship eligible for Azure Artifact Signing? | Windows signing route | Owner | Phase 7 |
 | Q-11 | Are the candidate names free as domains and trademarks? | Rename | Owner | Before first publish |
+| Q-14 | Can memory use be limited before MailKit and the MCP SDK build their objects from an oversized reply or message? | Memory safety (SEC-13); possibly our own byte-counting stream | Spike | MM-004, MM-005 |
 | Q-13 | Can MailKit work with Yahoo's `UIDONLY` mode to see folders beyond 1,000 messages? | Yahoo support | Spike | MM-004 |
 | Q-12 | Will Microsoft accept a shared client ID from an individual for Outlook.com users, and is there a user cap? | Outlook.com onboarding | Phase 5 | MM-060 |

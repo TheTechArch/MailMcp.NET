@@ -33,7 +33,7 @@ Phases 4 and 5 can swap places, depending on what v0.1 users ask for.
 |---|---|
 | Objective | A sound basis for decisions |
 | Scope, deliverables | These documents |
-| Exit | Owner has decided D-01 to D-06 |
+| Exit | User conversations and the question to Adjutant are done (MM-013, MM-014), then the owner decides D-01 to D-06 |
 | Complexity | Done, except for approval |
 
 ## Phase 1: Foundations
@@ -41,13 +41,13 @@ Phases 4 and 5 can swap places, depending on what v0.1 users ask for.
 | | |
 |---|---|
 | Objective | Safe base, and answers to the largest technical unknowns |
-| Scope | MM-001 to MM-013: user conversations, spikes, vault, permissions, connections, account commands, MCP host |
+| Scope | MM-001 to MM-012: spikes, vault, permissions, connections, account commands, MCP host |
 | Deliverables | A program that stores an account, tests it and lists it in an MCP client |
 | Depends on | D-01 to D-06 |
 | Requirements | FR-ACC (Must), FR-CLI-01, SEC-01 to SEC-07, SEC-14, SEC-23, SEC-24 |
 | Security | Permissions and secrets exist **before** any tool reads mail |
 | Tests | Permission matrix, TLS faults, secret leakage, redirection |
-| Exit | Spike reports and user conversations reviewed by the owner; fault scripts pass on three systems; ADRs updated |
+| Exit | Spike reports reviewed by the owner; fault scripts pass on three systems; ADRs updated |
 | Complexity | High: most unknowns are here |
 
 ## Phase 2: Reading
@@ -56,12 +56,12 @@ Phases 4 and 5 can swap places, depending on what v0.1 users ask for.
 |---|---|
 | Objective | Useful, economical and harmless reading |
 | Scope | MM-020 to MM-030 |
-| Deliverables | Six tools, client setup. Used by the maintainer, not published |
+| Deliverables | Six tools, client setup. Pilot with one provider and one client, used by the maintainer and a few others, not published |
 | Depends on | Phase 1 |
 | Requirements | FR-READ (except 14), FR-ATT-01 to FR-ATT-05, FR-CLI-02, SEC-08 to SEC-11, SEC-13, SEC-16, SEC-20 |
 | Security | First contact with hostile content: cleaning, limits, safe files |
 | Tests | Corpus, fuzzing, real servers, performance |
-| Exit | Performance targets measured; attacker client fails to exceed permissions; flags unchanged |
+| Exit | Performance targets measured; attacker client fails to exceed permissions; flags unchanged; owner reviews the pilot and confirms the content of v0.1 |
 | Complexity | High |
 
 ## Phase 3: Drafts and first public release

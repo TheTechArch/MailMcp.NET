@@ -9,9 +9,13 @@ Connect any mailbox that accepts a password or app password, let the assistant s
 The brief suggested read-only first, with drafting in phase 5. We recommend **including drafts and leaving out organizing**:
 
 1. The main use case ([UC-13](../discovery/personas-and-use-cases.md#uc-13-press-material-workflow)) needs drafts and no moves.
-2. A draft is stored over IMAP. No SMTP, approval channel or sending risk is needed.
+2. A draft is stored over IMAP. No SMTP and no approval channel are needed. Unusual servers that act on saved messages are covered in the [protocol analysis](../architecture/email-protocol-analysis.md#drafts).
 3. Read-only servers are common. Read and draft with permissions enforced in the server is a more useful first impression.
 4. Moving mail has the most awkward protocol variants and can wait.
+
+## Pilot first
+
+At the end of phase 2, the maintainer and a few of the people from MM-013 use search and reading with one provider and one AI client. Attachments and drafts are released in v0.1 if the conversations and the pilot confirm that they are needed. UC-13 suggests they are.
 
 ## Included
 

@@ -6,7 +6,7 @@ Detailed evidence, RFC sections and source references: [R3](../discovery/researc
 
 | Identifier | Scope | Stable? | Our use |
 |---|---|---|---|
-| Account alias | This installation | Until the user changes it | Part of the reference |
+| Account alias and tag | This installation | The random tag is new for each registration, also when an alias is reused | Part of the reference |
 | Folder path | Account | Until renamed | Part of the reference |
 | UIDVALIDITY | Folder | Changes when UIDs are reassigned | Part of the reference, checked on every use |
 | UID | Folder and UIDVALIDITY | Yes, within that pair | Part of the reference |
@@ -16,9 +16,9 @@ Detailed evidence, RFC sections and source references: [R3](../discovery/researc
 
 The folder, UIDVALIDITY and UID together name one message that never changes, apart from its flags. A message's folder is part of its identity, so **moving a message always gives it a new reference**.
 
-**Message reference.** Text in the form `account:folder:uidvalidity:uid`, for example `work:INBOX/Press:1718000000:4711`. It is parsed from both ends, because only the folder may contain a colon. It is readable, needs no local storage and grants nothing: permission is checked every time. See [ADR-0006](adr/0006-message-references.md).
+**Message reference.** Text in the form `account.tag:folder:uidvalidity:uid`, for example `work.7k2f9q:INBOX/Press:1718000000:4711`. It is parsed from both ends, because only the folder may contain a colon. It is readable, needs no local storage and grants nothing: permission is checked every time. See [ADR-0006](adr/0006-message-references.md).
 
-When UIDVALIDITY differs or the message is gone, the result is `stale_reference`. The server may suggest a new search. It never silently looks for a substitute.
+When the account tag or UIDVALIDITY differs, or the message is gone, the result is `stale_reference`. The server may suggest a new search. It never silently looks for a substitute.
 
 ## Moving messages
 
@@ -30,6 +30,8 @@ When UIDVALIDITY differs or the message is gone, the result is `stale_reference`
 
 Why refuse: without UIDPLUS the only way to remove the original is plain EXPUNGE, which removes *every* message marked deleted, including ones marked by another program. MailKit hides this by unflagging the others, expunging and flagging them again. A crash in between loses flags, and other programs can interfere. With MOVE but no UIDPLUS, MailKit instead sends MOVE by sequence number, silently leaving out messages that have vanished. So:
 
+- This is a limit we choose because of MailKit. `UID MOVE` itself does not need UIDPLUS.
+- Even with UIDPLUS, a server may not report the new reference, for example for folders whose UIDs do not last. The result then has no new reference and cannot be undone automatically.
 - Check capabilities before calling MailKit's move and expunge functions.
 - Always close folders with `expunge: false`.
 - A failed MOVE may have moved some messages. Check each one and report it individually.
@@ -53,7 +55,7 @@ Fetch in order: selected header fields, structure, size and flags first; then on
 | Non-ASCII text may be refused | Return `unsupported_by_server`; never change the term silently. MailKit retries by itself with damaged characters, so after any `BADCHARSET` reply discard the result and the connection |
 | Messages marked as deleted still exist | Leave them out of every search |
 | "Has attachment" is not an IMAP criterion | Check structure of candidates, at most 500 per call, with a cursor to continue |
-| SORT is optional | Order by UID, newest first, within a folder; merge folders by received date |
+| SORT is optional | Order by UID, newest first, within a folder; merge folders by received date, taking the next entry of each. Across folders the order is therefore approximate, and the tool says so |
 
 **Ordering caveat.** UID order is the order in which messages arrived in the folder. A message moved there recently counts as new even when its date is old. The tool description says so.
 
@@ -82,7 +84,7 @@ Server THREAD covers one folder only and would miss the replies in Sent. The met
 
 1. Read `Message-ID`, `In-Reply-To` and `References` of the starting message.
 2. Search the message's folder, Inbox, Sent and Archive (or All) for related identifiers, and repeat with new ones: at most 3 rounds, 100 messages or the call's time limit.
-3. Remove duplicates by `Message-ID`, keeping every reference.
+3. Show messages with the same `Message-ID` as separate entries and mark them `duplicateOf`. The sender controls that header, so two different messages can share it; none is hidden.
 4. Return `searchedFolders` and `limitReached`. The result never claims to be complete, because a reply may be filed elsewhere.
 
 Provider conversation identifiers are left out of v0.1: MailKit can search by them only for Gmail.
@@ -91,7 +93,9 @@ Messages are never joined by subject alone.
 
 ## Drafts
 
-**Creating.** Before APPEND, the journal stores `draftId`, our Message-ID, the Drafts folder and its UIDVALIDITY. The message is added with the `\Draft` flag. If the server returns no UID, or the outcome is unknown, the draft is looked up by Message-ID, accepting exactly one match. `draftId` is returned in every case, so the assistant can ask again without creating a second draft.
+**Creating.** Before APPEND, the journal stores the assistant's `requestId` with a hash of the request, `draftId`, our Message-ID, the Drafts folder and its UIDVALIDITY. The message is added with the `\Draft` flag. If the server returns no UID, or the outcome is unknown, the draft is looked up by Message-ID, accepting exactly one match. If the answer is lost, the assistant repeats the call with the same `requestId` and gets the recorded outcome instead of a second draft.
+
+**Saving can send on unusual servers.** Courier can mail anything saved in a designated folder (capability `XCOURIEROUTBOX`), and server-side Sieve scripts run on IMAP events (RFC 6785) can forward a saved message. The Drafts folder must therefore be named by the server or confirmed by the user, never only guessed, and setup warns when `XCOURIEROUTBOX` is offered. We can state that we saved a message in a folder, not that no server rule acted on it.
 
 **"Unchanged since"** means both:
 1. The same reference still exists and is not marked deleted. An edit in another mail program creates a new message with a new UID.
@@ -111,15 +115,14 @@ stateDiagram-v2
   Transmitting --> NotSent: 4xx or 5xx reply
   Transmitting --> Unknown: connection lost, timeout, cancelled
   NotSent --> Draft: may be tried again with a new approval
-  Unknown --> Accepted: found in Sent
-  Unknown --> ManualCheck: not found
+  Unknown --> ManualCheck: a person decides
 ```
 
 - A draft in state `Accepted` or `Unknown` is never submitted again.
 - `Accepted` means the provider took responsibility. It does not mean delivered.
 - The state is written to disk **before** the data is transmitted. A process that dies there leaves `Unknown`, not a message that looks unsent.
 - The timeout after the message data is 10 minutes, as RFC 5321 advises. MailKit's default is 2.
-- `Unknown` is never retried. If the message is not found in Sent, a person decides. Not finding it proves nothing.
+- `Unknown` is never retried, and it stays `Unknown`. Finding a similar message in Sent is reported as a hint only: a mail program may have saved the copy without this submission being accepted. Not finding one proves nothing either.
 - Some servers, reportedly including Microsoft 365, replace the Message-ID. Also compare time, recipients and subject.
 - Our drafts have no Bcc. If it is added later (FR-COMP-13), note that MailKit hides Bcc only with its own default format options.
 

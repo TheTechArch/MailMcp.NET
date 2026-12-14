@@ -45,6 +45,7 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 | FR-ATT-06 | Won't | - | UC-05 | [0007](../architecture/adr/0007-server-side-capabilities.md) | - | - |
 | FR-ATT-07 | Should | 3 | UC-06 | [0007](../architecture/adr/0007-server-side-capabilities.md) | MM-042 | Integration |
 | FR-COMP-01 | Must | 3 | UC-06, UC-13 | [0009](../architecture/adr/0009-draft-first-sending.md) | MM-042 | Integration; provider checklist |
+| FR-COMP-14 | Must | 3 | UC-06, UC-13 | [0009](../architecture/adr/0009-draft-first-sending.md) | MM-042 | Integration |
 | FR-COMP-02 | Must | 3 | UC-06, UC-13 | [0009](../architecture/adr/0009-draft-first-sending.md) | MM-040 | Integration; provider checklist |
 | FR-COMP-03 | Should | 3 | UC-06 | [0009](../architecture/adr/0009-draft-first-sending.md) | MM-040 | Integration; provider checklist |
 | FR-COMP-04 | Should | 4 | UC-06 | [0009](../architecture/adr/0009-draft-first-sending.md) | MM-053 | Integration |
@@ -148,14 +149,14 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 | UC-03 Understand a conversation and extract facts, citing the message | FR-READ-07, FR-READ-08, FR-READ-09, FR-READ-11, FR-READ-15 |
 | UC-04 Find messages that still need a reply, from me or from others | FR-READ-14 |
 | UC-05 Collect attachments for analysis | FR-ATT-01, FR-ATT-02, FR-ATT-03, FR-ATT-04, FR-ATT-05 |
-| UC-06 Draft a reply or follow-up for review | FR-ATT-07, FR-COMP-01, FR-COMP-02, FR-COMP-03, FR-COMP-04, FR-COMP-05, FR-COMP-06 |
+| UC-06 Draft a reply or follow-up for review | FR-ATT-07, FR-COMP-01, FR-COMP-14, FR-COMP-02, FR-COMP-03, FR-COMP-04, FR-COMP-05, FR-COMP-06 |
 | UC-07 Organize the mailbox: flag, move, archive, trash | FR-ORG-01, FR-ORG-02, FR-ORG-03, FR-ORG-04, FR-ORG-05, FR-ORG-06, FR-ORG-07 |
 | UC-08 Process newsletters: digest, then file | FR-READ-05, FR-READ-06, FR-READ-08, FR-READ-13, FR-ORG-02, FR-ORG-05 |
 | UC-09 Work across several accounts with different permissions | FR-ACC-01, FR-ACC-05, FR-ACC-06, FR-ACC-08, FR-READ-04 |
 | UC-10 Combine mail with a repository or local files | Same tools as UC-02, UC-03 and UC-05; the AI client combines the results |
 | UC-11 Send a reviewed message without leaving the assistant | FR-COMP-07, FR-COMP-13, FR-COMP-08, FR-COMP-09, FR-COMP-10, FR-COMP-11 |
 | UC-12 Set up, check and repair an account | FR-ACC-02, FR-ACC-03, FR-ACC-04, FR-ACC-05, FR-ACC-07, FR-ACC-09, FR-ACC-10, FR-ACC-11, FR-ACC-12, FR-ACC-14, FR-ACC-13, FR-CLI-01, FR-CLI-02, FR-CLI-03, FR-ADV-07 |
-| UC-13 Press-material workflow (below) | FR-READ-03, FR-READ-08, FR-READ-10, FR-ATT-02, FR-ATT-03, FR-COMP-01, FR-COMP-02 |
+| UC-13 Press-material workflow (below) | FR-READ-03, FR-READ-08, FR-READ-10, FR-ATT-02, FR-ATT-03, FR-COMP-01, FR-COMP-14, FR-COMP-02 |
 | UC-14 Build a dated timeline or evidence list from mail | Same tools as UC-02 and UC-03 |
 | UC-15 Summarize machine-generated mail: backup, monitoring and DMARC reports. Compressed reports are saved; the AI client must unpack them | FR-READ-12, FR-ATT-02 |
 | UC-16 Compare document versions received over time, such as price lists or contracts | Same tools as UC-02 and UC-05 |
@@ -164,4 +165,4 @@ Links each requirement to its origin, decision, work item and test. **Generated*
 
 | Must | Should | Could | Won't | All |
 |---|---|---|---|---|
-| 75 | 31 | 6 | 10 | 122 |
+| 76 | 31 | 6 | 10 | 123 |

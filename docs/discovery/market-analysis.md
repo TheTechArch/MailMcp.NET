@@ -52,7 +52,7 @@ Worth a deliberate answer, because Adjutant and Postfach are MIT-licensed C#.
 | Build on Postfach | Closest security thinking | A remote container that needs a public HTTPS address; no local desktop path described |
 | New project | Small, local, NuGet-first, and a demonstration of AI-driven engineering | Starts from zero in a crowded field |
 
-**Recommendation:** new project, because two stated goals (a local-first design and a showcase for the development process) are not served by either. This is [D-02](../planning/decision-register.md). If reach matters more than the showcase, contributing to Adjutant is the better choice.
+**Recommendation:** decide after two cheap checks: conversations with possible users (MM-013), and asking Adjutant whether it would accept a read permission that excludes delete and move (MM-014). Its `emailRead` includes both today. We still lean towards a new project, because two stated goals (a local-first design and a showcase for the development process) are not served by either. This is [D-02](../planning/decision-register.md). If reach matters more than the showcase, contributing to Adjutant is the better choice.
 
 ## Name
 
