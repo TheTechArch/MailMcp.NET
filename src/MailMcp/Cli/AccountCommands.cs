@@ -142,11 +142,17 @@ internal sealed class AccountCommands(IVault vault)
         Console.WriteLine();
         var suggestion = account.DownloadFolder
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "mailmcp", account.Alias);
-        var folder = Ask("Folder for attachments", suggestion, FolderProblem);
+        Console.WriteLine("Press Enter to use the suggested folder, or type another one.");
+        var folder = Ask("Folder for attachments", suggestion, v =>
+            v != suggestion && PathProblem(v) is null && !Directory.Exists(v) && !Confirmed(v) ? "Then give another folder." : FolderProblem(v));
         return account with { DownloadFolder = Path.GetFullPath(folder) };
     }
 
-    internal static string? FolderProblem(string folder)
+    /// <summary>Without this, a command pasted by mistake became the name of a new folder.</summary>
+    private static bool Confirmed(string folder) =>
+        Ask($"  This folder does not exist: {folder}{Environment.NewLine}  Create it? (y/n)", null, v => v is "y" or "n" ? null : "Type y or n.") == "y";
+
+    internal static string? PathProblem(string folder)
     {
         if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal))
         {
@@ -159,10 +165,20 @@ internal sealed class AccountCommands(IVault vault)
             return "That folder holds your saved accounts. Choose another one.";
         }
 
+        return full.Contains(".exe ", StringComparison.OrdinalIgnoreCase) ? "That looks like a command, not a folder." : null;
+    }
+
+    internal static string? FolderProblem(string folder)
+    {
+        if (PathProblem(folder) is { } problem)
+        {
+            return problem;
+        }
+
         try
         {
             // Also shows whether the drive can mark files as coming from the internet.
-            DownloadFile.Create(full).DisposeAsync().AsTask().GetAwaiter().GetResult();
+            DownloadFile.Create(Path.GetFullPath(folder)).DisposeAsync().AsTask().GetAwaiter().GetResult();
             return null;
         }
         catch (MailError e)

@@ -2,6 +2,7 @@ using MailKit;
 
 namespace MailMcp.Mail;
 
+/// <param name="Size">Estimated, because the server only knows the size in transfer encoding.</param>
 /// <param name="Inline">
 /// An image meant to be shown in the text. Only images: some mail programs also give ordinary documents an embed ID.
 /// </param>
@@ -16,8 +17,12 @@ internal static class Parts
         Leaves(summary)
             .Where(p => p.IsAttachment || !string.IsNullOrEmpty(p.FileName) || p is not BodyPartText)
             .Select(p => new AttachmentInfo(
-                p.PartSpecifier, p.FileName, p.ContentType.MimeType, p.Octets,
+                p.PartSpecifier, p.FileName, p.ContentType.MimeType, DecodedSize(p),
                 Inline: !p.IsAttachment && !string.IsNullOrEmpty(p.ContentId) && p.ContentType.IsMimeType("image", "*")));
+
+    /// <summary>Base64 turns 57 bytes into a line of 78.</summary>
+    private static long DecodedSize(BodyPartBasic part) =>
+        string.Equals(part.ContentTransferEncoding, "base64", StringComparison.OrdinalIgnoreCase) ? part.Octets * 57L / 78 : part.Octets;
 
     /// <summary>Plain text when it has content, otherwise HTML.</summary>
     public static BodyPartText? Text(IMessageSummary summary)

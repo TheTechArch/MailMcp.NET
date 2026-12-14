@@ -316,7 +316,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             attachments = m.Attachments.Take(MaxAttachmentsListed).Select(a => new
             {
                 part = a.Part,
-                size = a.Size,
+                approximateSize = a.Size,
                 inline = a.Inline,
                 untrusted = new { name = Line(a.Name ?? "", 150), type = Line(a.Type, 100) },
             }),

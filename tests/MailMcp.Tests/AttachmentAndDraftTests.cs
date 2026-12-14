@@ -74,6 +74,9 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
         Assert.Contains("ZoneId=3", File.ReadAllText(path + ":Zone.Identifier"));
         Assert.Single(Directory.GetFiles(_root, "*", SearchOption.AllDirectories));
         Assert.DoesNotContain("evil", path);
+
+        var described = (await session.CallAsync("mail_read", new { refs = new[] { Ref(session) } })).GetProperty("items")[0].GetProperty("attachments")[0];
+        Assert.InRange(described.GetProperty("approximateSize").GetInt64(), content.Length * 0.99, content.Length * 1.01);
     }
 
     [Fact]
@@ -227,6 +230,7 @@ public sealed class AttachmentAndDraftTests : IAsyncDisposable
     public void Setup_refuses_unsuitable_download_folders()
     {
         Assert.NotNull(AccountCommands.FolderProblem("relative"));
+        Assert.NotNull(AccountCommands.FolderProblem(Path.Combine(_root, "mailmcp.exe account allow work draft")));
         Assert.NotNull(AccountCommands.FolderProblem(@"\\server\share"));
         Assert.NotNull(AccountCommands.FolderProblem(UserFolder.Path + @"\sub"));
         Assert.Null(AccountCommands.FolderProblem(Path.Combine(_root, "new")));
