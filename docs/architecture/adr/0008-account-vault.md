@@ -1,0 +1,19 @@
+# ADR-0008: Account settings stored with the secret
+
+Status: Proposed · Date: 2026-12-14
+
+**Context.** Many AI agents can edit files without being able to run commands freely. If permissions, server address or allowlist were in an ordinary file, a misled agent could grant itself sending rights, or point the program at another host and have the real password sent there, with a simple file edit. Launch settings from a repository could do the same by naming another file.
+
+**Decision.** Address, TLS settings, user name, secret, identities, capabilities, allowlist and folders form one record in the operating system's credential store. There is no configuration file.
+
+Storage rules: one lock across processes around every read-change-write; every save is read back and compared; an unreadable record is an error, never an empty vault; on Windows our own small DPAPI adapter writes to a temporary file, replaces atomically and keeps one backup. For macOS and Linux, MSAL Extensions' `Storage` class is the first candidate, to be confirmed by spike MM-003.
+
+**Alternatives.** MSAL `Storage` on all platforms (see consequences); a JSON file plus the secret in the store (usual, but open to redirection); the same with a signature (more complex, and the key is readable by the same user); an own encrypted file.
+
+**Consequences.**
+- Nobody edits JSON, and nothing sensitive can be committed by accident.
+- Settings cannot be managed with ordinary file tools; `account show` compensates.
+- It gives no protection from programs of the same user. That includes a repository whose MCP configuration starts a program of its own. On Linux, a changed session-bus address could also present a forged record; MM-003 checks whether the standard address can be enforced.
+- Reading the MSAL source showed no cross-process lock, direct overwriting on Windows, and write failures that are only logged. Hence the storage rules above.
+
+**Reconsider when** MM-003 shows that a platform store cannot hold the record reliably.
