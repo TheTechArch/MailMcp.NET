@@ -30,18 +30,18 @@ public interface IGenerationStore
 }
 
 [SupportedOSPlatform("windows")]
-public sealed class RegistryGenerationStore(string keyPath = @"Software\MailMcp") : IGenerationStore
+public sealed class RegistryGenerationStore(string keyPath = @"Software\MailMcp", string valueName = "VaultGeneration") : IGenerationStore
 {
     public long Get()
     {
         using var key = Registry.CurrentUser.OpenSubKey(keyPath);
-        return key?.GetValue("VaultGeneration") is long value ? value : 0;
+        return key?.GetValue(valueName) is long value ? value : 0;
     }
 
     public void Set(long generation)
     {
         using var key = Registry.CurrentUser.CreateSubKey(keyPath);
-        key.SetValue("VaultGeneration", generation, RegistryValueKind.QWord);
+        key.SetValue(valueName, generation, RegistryValueKind.QWord);
     }
 }
 

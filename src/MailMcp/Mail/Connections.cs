@@ -1,6 +1,5 @@
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography.X509Certificates;
 using MailKit;
 using MailKit.Net.Imap;
 using MailKit.Security;
@@ -112,87 +111,8 @@ public sealed class Connections : IAsyncDisposable
         }
     }
 
-    private async Task<(ImapClient, LimitedStream)> ConnectAsync(Account account, CancellationToken ct)
-    {
-        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        try
-        {
-            await socket.ConnectAsync(account.Host, account.Port, ct);
-        }
-        catch (SocketException e)
-        {
-            socket.Dispose();
-            throw new MailError("network", "The mail server could not be reached. Check the server name, port and network.", e);
-        }
-        catch
-        {
-            socket.Dispose();
-            throw;
-        }
-
-        var traffic = new LimitedStream(new NetworkStream(socket, ownsSocket: true));
-        var client = new ImapClient { CheckCertificateRevocation = CertificateCheckForTests is null };
-        var revocationUnavailable = false;
-        var signingIn = false;
-        client.ServerCertificateValidationCallback = (sender, certificate, chain, errors) =>
-        {
-            if (CertificateCheckForTests is { } check)
-            {
-                return check(sender, certificate, chain, errors);
-            }
-
-            revocationUnavailable = errors == SslPolicyErrors.RemoteCertificateChainErrors
-                && chain is { ChainStatus.Length: > 0 }
-                && chain.ChainStatus.All(s => (s.Status & ~(X509ChainStatusFlags.RevocationStatusUnknown | X509ChainStatusFlags.OfflineRevocation)) == 0);
-            return errors == SslPolicyErrors.None;
-        };
-
-        try
-        {
-            // Never SecureSocketOptions.Auto or StartTlsWhenAvailable: both can fall back to plaintext (SEC-07).
-            var security = account.Tls == TlsMode.Implicit ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls;
-            await client.ConnectAsync(traffic, account.Host, account.Port, security, ct);
-            if (!client.IsSecure)
-            {
-                throw new MailError("tls_failed", "The connection is not encrypted, so the password was not sent.");
-            }
-
-            client.AuthenticationMechanisms.Remove("XOAUTH2");
-            client.AuthenticationMechanisms.Remove("OAUTHBEARER");
-            signingIn = true;
-            await client.AuthenticateAsync(account.UserName, account.Password, ct);
-            return (client, traffic);
-        }
-        catch (Exception e)
-        {
-            client.Dispose();
-            await traffic.DisposeAsync();
-            if (signingIn)
-            {
-                // A server that offers no usable sign-in method is reported like a refused sign-in.
-                if (e is NotSupportedException)
-                {
-                    throw SignInRefused(e);
-                }
-
-                throw;
-            }
-
-            if (e is SslHandshakeException && revocationUnavailable)
-            {
-                throw new MailError("revocation_unavailable",
-                    "The certificate's revocation status could not be checked, so the password was not sent. Try again later.", e);
-            }
-
-            if (e is SslHandshakeException or NotSupportedException)
-            {
-                throw new MailError("tls_failed",
-                    "No trusted encrypted connection could be made, so the password was not sent. Check that the server name is the one your mail host gives for IMAP, and the port and encryption type.", e);
-            }
-
-            throw;
-        }
-    }
+    private Task<(ImapClient, LimitedStream)> ConnectAsync(Account account, CancellationToken ct) =>
+        SecureConnection.OpenAsync(new ImapClient(), "IMAP", account.Host, account.Port, account.Tls, account.UserName, account.Password, CertificateCheckForTests, ct);
 
     private Slot SlotFor(string tag)
     {
@@ -266,9 +186,7 @@ public sealed class Connections : IAsyncDisposable
         _stop.Dispose();
     }
 
-    private static MailError SignInRefused(Exception? cause) => new("auth_required",
-        "The mail server refused the sign-in. The password may be wrong or expired, the host may need an app password, or IMAP may be switched off. The user can check it in a terminal with: mailmcp account test",
-        cause);
+    private static MailError SignInRefused(Exception? cause) => SecureConnection.SignInRefused(cause);
 
     private sealed class Slot
     {

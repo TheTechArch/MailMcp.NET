@@ -13,6 +13,7 @@ public enum Capability
     Attach = 8,
     Organize = 16,
     Trash = 32,
+    Send = 64,
 }
 
 /// <summary>Both modes are encrypted. There is deliberately no plaintext or "automatic" choice (SEC-07).</summary>
@@ -42,6 +43,42 @@ public sealed class FolderMarks : Dictionary<string, uint>, IEquatable<FolderMar
     public override bool Equals(object? obj) => Equals(obj as FolderMarks);
 
     public override int GetHashCode() => this.Aggregate(Count, (hash, mark) => hash ^ HashCode.Combine(mark.Key, mark.Value));
+}
+
+/// <summary>The server for outgoing mail.</summary>
+/// <param name="UserName">Null: the same as for reading, and so is the password.</param>
+/// <param name="SaveCopy">False when the mail host puts a copy in Sent by itself.</param>
+public sealed record OutgoingServer(string Host, int Port, TlsMode Tls, string? UserName, string? Password, bool SaveCopy)
+{
+    /// <summary>Keeps the password out of logs, exceptions and test output.</summary>
+    public override string ToString() => $"Outgoing server {Host}";
+}
+
+/// <summary>
+/// Who may be written to when sending: exact addresses, and domains as <c>@example.com</c>. Empty means nobody (SEC-17).
+/// Equal when the content is equal, for the same reason as <see cref="FolderMarks"/>.
+/// </summary>
+public sealed class RecipientList : List<string>, IEquatable<RecipientList>
+{
+    public RecipientList()
+    {
+    }
+
+    public RecipientList(IEnumerable<string> entries) : base(entries)
+    {
+    }
+
+    /// <summary>A subdomain is another domain.</summary>
+    public bool Allows(string address) =>
+        this.Any(e => e.StartsWith('@')
+            ? address.LastIndexOf('@') is > 0 and var at && address[at..].Equals(e, StringComparison.OrdinalIgnoreCase)
+            : address.Equals(e, StringComparison.OrdinalIgnoreCase));
+
+    public bool Equals(RecipientList? other) => other is not null && this.SequenceEqual(other, StringComparer.Ordinal);
+
+    public override bool Equals(object? obj) => Equals(obj as RecipientList);
+
+    public override int GetHashCode() => this.Aggregate(Count, HashCode.Combine);
 }
 
 /// <summary>
@@ -88,6 +125,10 @@ public sealed partial record Account
 
     /// <summary>Only files directly in here can be attached to drafts. The real path, after all links.</summary>
     public string? OutboxFolder { get; init; }
+
+    public OutgoingServer? Outgoing { get; init; }
+
+    public RecipientList? AllowedRecipients { get; init; }
 
     /// <summary>The folders whose purpose the user confirmed, and which are therefore protected.</summary>
     public IEnumerable<string> ConfirmedFolders() => new[] { DraftsFolder, SentFolder, JunkFolder, TrashFolder }.OfType<string>();

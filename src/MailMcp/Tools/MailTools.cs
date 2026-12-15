@@ -1,10 +1,13 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.Versioning;
+using System.Text.Json;
 using MailMcp.Accounts;
 using MailMcp.Content;
 using MailMcp.Mail;
 using MailMcp.Policy;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 
 namespace MailMcp.Tools;
 
@@ -12,15 +15,20 @@ namespace MailMcp.Tools;
 /// The MCP tools. Contracts: docs/architecture/mcp-tool-catalog.md. Everything a sender wrote goes under
 /// <c>untrusted</c> (SEC-08).
 /// </summary>
-internal sealed class MailTools(Gate gate, Connections connections, Journal journal)
+[SupportedOSPlatform("windows")]
+internal sealed class MailTools(Gate gate, Connections connections, Journal journal, SendLog sendLog)
 {
     private const int MaxRefs = 10;
     private const int MaxAttachmentsListed = 30;
+    private const int MaxRecipientsListed = 30;
+    private const string ApprovalName = "approval";
+    private const string DecisionName = "decision";
 
     private readonly Search _search = new(gate, connections);
     private readonly Reader _reader = new(gate, connections);
     private readonly Attachments _attachments = new(gate, connections);
     private readonly Organizer _organizer = new(connections, journal);
+    private readonly Sender _sender = new(gate, connections, journal, sendLog, new Organizer(connections, journal));
 
     [Description("List the configured email accounts and what you may do with each. Call this first if you do not know the account name.")]
     public CallToolResult ListAccounts() => Answer.Json(new
@@ -32,6 +40,8 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             capabilities = Names(a, allowed: true),
             notAllowed = Names(a, allowed: false),
             attachFrom = a.Capabilities.HasFlag(Capability.Attach) ? a.OutboxFolder : null,
+            sendTo = a.Capabilities.HasFlag(Capability.Send) ? (a.AllowedRecipients ?? []).Take(MaxRecipientsListed) : null,
+            moreSendTo = a.Capabilities.HasFlag(Capability.Send) && a.AllowedRecipients?.Count > MaxRecipientsListed ? a.AllowedRecipients.Count - MaxRecipientsListed : (int?)null,
         }),
         howToAllow = "The user can allow more in a terminal with: mailmcp account allow <account> <capability>",
     });
@@ -223,7 +233,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         moreErrors = outcome.Failures.Count > MaxRefs ? outcome.Failures.Count - MaxRefs : (int?)null,
     };
 
-    [Description("Save a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This does NOT send it; the user checks and sends it in their mail program. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients and attachments the draft has. To correct a draft you made, create a new one and move the old one to Trash with mail_trash, if you have that tool.")]
+    [Description("Save a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This does NOT send it; the user checks and sends it in their mail program, or you use mail_send_draft, if you have that tool. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients and attachments the draft has. To correct a draft you made, create a new one and move the old one to Trash with mail_trash, if you have that tool.")]
     public async Task<CallToolResult> CreateDraft(
         [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
         [Description("new, reply, reply_all or forward")] string kind,
@@ -289,6 +299,81 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
 
         return Answer.Json(Describe(outcome, 0, 0));
     }
+
+    [Description("Ask the user to approve sending a draft you made with mail_create_draft, and send it if they do. Only when the user asked to send it. The question shows the recipients and the text. Outcome accepted means that the mail server took it, not that it has arrived. After unknown, never make a new draft of the same email unless the user says it was not sent.")]
+    public async Task<CallToolResult> SendDraft(
+        McpServer server, RequestContext<CallToolRequestParams> context,
+        [Description("draftId from mail_create_draft")] string draftId,
+        CancellationToken ct = default)
+    {
+        if (draftId is not { Length: > 0 and <= 40 })
+        {
+            throw MailError.InvalidArgument("draftId must be the one from mail_create_draft.");
+        }
+
+        if (context.Params?.RequestState is { } key)
+        {
+            var answer = context.Params.InputResponses?.TryGetValue(ApprovalName, out var given) == true
+                ? given.Deserialize(InputResponse.ElicitResultJsonTypeInfo) : null;
+            return Answer.Json(Describe(await _sender.AnswerAsync(draftId, key, Choice(answer), ct)));
+        }
+
+        if (server.ClientCapabilities?.Elicitation?.Form is null)
+        {
+            throw new MailError("approval_unavailable", "This AI client cannot show the user a question, so nothing can be sent from here. The draft is kept, and the user can send it in their mail program.");
+        }
+
+        var (outcome, question) = await _sender.AskAsync(draftId, ct);
+        if (question is null)
+        {
+            return Answer.Json(Describe(outcome!));
+        }
+
+        throw new InputRequiredException(new Dictionary<string, InputRequest>
+        {
+            [ApprovalName] = InputRequest.ForElicitation(new ElicitRequestParams
+            {
+                Message = question.Text,
+                RequestedSchema = new()
+                {
+                    // A required choice without a default, because some clients accept a form without fields by themselves.
+                    Properties = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition>
+                    {
+                        [DecisionName] = new ElicitRequestParams.UntitledSingleSelectEnumSchema { Title = "Decision", Enum = [Sender.Refuse, Sender.Approve] },
+                    },
+                    Required = [DecisionName],
+                },
+            }),
+        }, question.Key);
+    }
+
+    /// <summary>Only the exact choice to send counts as yes. Everything unclear is an unanswered question.</summary>
+    private static bool? Choice(ElicitResult? answer)
+    {
+        if (answer?.Action == "decline")
+        {
+            return false;
+        }
+
+        return answer?.Action == "accept" && answer.Content?.TryGetValue(DecisionName, out var choice) == true && choice.ValueKind == JsonValueKind.String
+            ? choice.GetString() switch { Sender.Approve => true, Sender.Refuse => false, _ => null }
+            : null;
+    }
+
+    private static object Describe(SendOutcome outcome) => new
+    {
+        outcome = outcome.State switch { SendState.Accepted => "accepted", SendState.NotSent => "not_sent", _ => "unknown" },
+        account = outcome.Account,
+        draftId = outcome.DraftId,
+        repeated = outcome.Repeated ? true : (bool?)null,
+        reason = outcome.Reason?.Code,
+        nextStep = outcome.Reason?.NextStep
+            ?? (outcome.Draft == "still_in_drafts" ? "The draft is still in the Drafts folder. Tell the user, so that they do not send it a second time." : null),
+        messageId = outcome.MessageId,
+        sentCopy = outcome.SentCopy,
+        draft = outcome.Draft,
+        untrusted = outcome.Refused is null ? null : new { notAllowed = outcome.Refused },
+    };
 
     [Description("Mark up to 50 emails as read or unread, or flag or unflag them. The answer gives the previous state, for undoing it.")]
     public async Task<CallToolResult> SetFlags(

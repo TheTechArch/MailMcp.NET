@@ -1,11 +1,11 @@
 # ADR-0009: Draft first, sending optional and approved
 
-Status: Proposed · Date: 2026-12-14
+Status: Accepted · Date: 2026-12-14, updated 2026-12-15
 
 **Context.** Sending is the most harmful thing a misled assistant can do with an email server. No client offers approval that the server can verify. A draft reviewed in the user's own mail program is familiar and needs no approval channel.
 
 **Decision.**
-1. The normal result is a draft. v0.1 contains no SMTP code at all.
+1. The normal result is a draft. Sending is off until the user allows it for an account in a terminal.
 2. Sending comes later, as a separate capability. The only tool sends an existing draft made by this server and unchanged since.
 3. Drafts have no Bcc field, because a hidden recipient is easy to overlook.
 4. A send needs all of: the capability, recipients on the allowlist, remaining quota, and an acceptance reported by the client through MCP elicitation tied to the content hash.
@@ -13,6 +13,12 @@ Status: Proposed · Date: 2026-12-14
 
 **Alternatives.** A direct `send_email` tool; a token returned to the model (shows what is sent, not that a person agreed); `confirmed: true`; an approval command. See the [threat model](../threat-model.md#approval-mechanisms).
 
-**Consequences.** Claude Desktop users probably cannot send through the server while it lacks elicitation for local servers; they send drafts by hand. Phase 6 is therefore worth starting only when a client used by non-developers supports elicitation for local servers, or enough developers ask for it. Unattended sending is not offered, **but it cannot be ruled out**: the server learns only that the client reported an acceptance, and hooks or a custom client can give one without a person. If a person must be guaranteed, the only answer is to send drafts by hand. The allowlist and limits are what hold without a person. The owner confirms this choice ([D-07](../../planning/decision-register.md)).
+**Consequences.** We first expected that Claude Desktop could not show the question for a local server. A test on 2026-12-15 showed that its Code tab does: the complete text was visible and the choice came back ([protocol analysis](../mcp-protocol-analysis.md#clients)). Its Chat tab was not tested. Clients that cannot ask cannot send. Unattended sending is not offered, **but it cannot be ruled out**: the server learns only that the client reported an acceptance, and hooks or a custom client can give one without a person. If a person must be guaranteed, the only answer is to send drafts by hand. The allowlist and limits are what hold without a person. The owner confirms this choice ([D-07](../../planning/decision-register.md)).
+
+**As built.**
+- The state that goes through the client is only a random key. What was asked (draft, hash of the final message, account, expiry) stays in the server process, so an altered, repeated or late answer finds nothing. This replaces the keyed hash first planned. An approval does not survive a restart.
+- The final message is built from the checked fields of the draft, not copied from it, so nothing that a server or program added is sent.
+- A copy in Sent is saved by us unless the user says that the mail host does it.
+- After sending, the draft is moved to Trash if that is allowed. Otherwise the answer says that it is still there.
 
 **Reconsider when** users have a well-argued need for unattended sending to fixed recipients.

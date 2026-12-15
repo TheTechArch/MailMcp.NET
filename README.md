@@ -11,7 +11,8 @@ Lets an AI assistant search and read your email, at any mail host with IMAP. It 
 - If you allow it: write drafts, replies and forwards, which you check and send in your own mail program
 - If you allow it: attach files to drafts, but only from one folder that you choose
 - If you allow it: mark emails as read or flagged, move them, create folders, and move emails to Trash
-- It has **no function** for sending email or deleting it for good, and reading does not mark mail as read
+- If you allow it: send a draft it wrote, only to recipients on your list, and only after asking you about that email
+- It has **no function** for deleting email for good, and reading does not mark mail as read
 
 ## Set up
 
@@ -63,7 +64,11 @@ A new account can only be read. Allow more for each account, here one called `wo
 .\artifacts\mailmcp\mailmcp.exe account allow work trash
 ```
 
-`attach` needs `draft` first. Start a new Claude Code session afterwards. `account deny work draft` takes a permission away, also from sessions that are running.
+```powershell
+.\artifacts\mailmcp\mailmcp.exe account allow work send
+```
+
+`attach` and `send` need `draft` first. Start a new Claude Code session afterwards. `account deny work draft` takes a permission away, also from sessions that are running.
 
 - **Attachments:** at most 25 MB per file. Programs and scripts are refused. Files get a name made by the program, and file types it does not know end in `.bin`.
 - **Drafts:** plain text. Check recipients, text and attachments before sending. An email the assistant read may have misled it.
@@ -73,6 +78,24 @@ A new account can only be read. Allow more for each account, here one called `wo
 - **Trash:** a permission of its own. The program cannot empty Trash, but your mail host may do so after some time. In the folder for drafts, only drafts the program made and you have not changed can be moved to Trash. This needs a mail server that confirms each saved draft by number, and does not work for drafts made by earlier versions.
 - **If you rename Trash, drafts, sent mail or spam:** moving stops until you run `account allow` for `organize` or `trash` again, because the program no longer knows which folders to protect. This also happens when a new folder gets the old name, and once after updating from a version before this one.
 - **Lost connection during a move:** the program does not try again by itself. It reports each email as moved, not moved, copied, or uncertain. An email is only reported as moved or marked when the server's answer shows it. If you withdraw the permission during a move, emails that are already copied are still finished, so that you do not get doubles.
+
+### Sending
+
+`account allow work send` asks for the outgoing (SMTP) server, whether a copy should be saved in Sent, and who may be written to. Start with your own address only. Later you can change the list without starting a new session:
+
+```powershell
+.\artifacts\mailmcp\mailmcp.exe recipients add work kari@example.com
+```
+
+`recipients list work` and `recipients remove work kari@example.com` show and shorten it. `@example.com` allows everyone at that domain, but not at its subdomains.
+
+- **Your AI client shows you each email** with recipients, subject, attachments and text. Nothing is sent unless you choose "Send this email". After a no, the same draft is not asked about again for an hour. A client that cannot show questions cannot send.
+- **The question is not a guarantee.** A script or a setting in the AI client can answer it for you. The list of recipients and the limits hold anyway.
+- **Only drafts the program made and nobody has changed** can be sent. Send the others in your mail program. The draft is compared again after you have answered, and exactly what you approved is sent.
+- **Limits per account:** 10 recipients per email, 10 emails per hour, 50 per day, and 20 questions per hour.
+- **Never twice.** If the connection is lost while an email is handed over, the result is `unknown`: look in your Sent folder. The program does not try that draft again, not even after a restart. `sends list` shows what was sent.
+- **Afterwards** the draft is moved to Trash if you allow `trash`. Otherwise it stays in Drafts, so take care not to send it a second time.
+- **Accepted is not delivered.** It means that your mail host took the email.
 
 To build a new version, first close the Claude Code sessions that use it, because Windows locks a running program.
 
@@ -87,7 +110,7 @@ To build a new version, first close the Claude Code sessions that use it, becaus
 ## What you should know first
 
 - **What the assistant reads is sent to the company behind it.**
-- **Emails can contain text that tries to mislead the assistant.** The program cannot send, but drafts can contain wrong recipients or text, emails can be moved or marked as read without you noticing, and the assistant can have other tools, such as web access, through which it could pass on what it read.
+- **Emails can contain text that tries to mislead the assistant.** Drafts can contain wrong recipients or text, so read the question before you approve sending, emails can be moved or marked as read without you noticing, and the assistant can have other tools, such as web access, through which it could pass on what it read.
 - **Other programs running as you can read the saved password.** Windows encrypts it for your user, not for this program. Use an app password if your host offers one.
 
 More in the [threat model](docs/architecture/threat-model.md).
@@ -98,6 +121,6 @@ More in the [threat model](docs/architecture/threat-model.md).
 dotnet run --project tests/MailMcp.Tests
 ```
 
-The tests use a fake mail server on your own computer, never a real mailbox. Design and plans are in [docs](docs/README.md).
+The tests use fake mail servers on your own computer, never a real mailbox. Design and plans are in [docs](docs/README.md).
 
 Licence: [Apache-2.0](LICENSE)

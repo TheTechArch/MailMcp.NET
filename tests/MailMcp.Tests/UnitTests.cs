@@ -5,6 +5,7 @@ using MailMcp.Content;
 using MailMcp.Mail;
 using MailMcp.Policy;
 
+[assembly: SupportedOSPlatform("windows")]
 [assembly: Xunit.v3.Parallelization(Mode = Xunit.Sdk.ParallelMode.None)]
 
 namespace MailMcp.Tests;

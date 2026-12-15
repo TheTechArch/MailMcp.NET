@@ -433,7 +433,8 @@ public sealed class OrganizeTests : IAsyncDisposable
         var names = (await session.Client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken)).Select(t => t.Name).ToHashSet();
         string[] all = ["mail_set_flags", "mail_move", "mail_create_folder", "mail_trash"];
         Assert.Equal(tools.Split(' ', StringSplitOptions.RemoveEmptyEntries), all.Where(names.Contains));
-        Assert.Contains(capability == Capability.Read ? "cannot change existing email, delete it or send it" : "cannot send email or delete it for good", session.Client.ServerInstructions);
+        Assert.Contains(capability == Capability.Read ? "cannot change or delete existing email" : "cannot delete email for good", session.Client.ServerInstructions);
+        Assert.Contains("cannot send email", session.Client.ServerInstructions);
     }
 
     [Theory]

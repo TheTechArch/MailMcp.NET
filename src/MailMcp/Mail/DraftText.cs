@@ -155,7 +155,7 @@ internal static class DraftText
         return (message, warnings);
     }
 
-    private static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
+    internal static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
     {
         if (files.Count == 0)
         {
@@ -197,8 +197,11 @@ internal static class DraftText
                 : throw new MailError("invalid_address", "Give each recipient as one address, such as kari@example.com or \"Kari Li\" <kari@example.com>.");
     }
 
-    private static bool IsUsable(MailboxAddress address) =>
-        address.Route.Count == 0 && address.Address is { Length: <= 254 } text
+    internal static bool IsUsable(MailboxAddress address) =>
+        address.Route.Count == 0 && IsUsable(address.Address);
+
+    internal static bool IsUsable(string? address) =>
+        address is { Length: <= 254 } text
         && text.All(c => char.IsAscii(c) && !char.IsControl(c) && c != ' ') && text.Split('@') is [{ Length: > 0 }, var domain]
         && Uri.CheckHostName(domain) == UriHostNameType.Dns;
 

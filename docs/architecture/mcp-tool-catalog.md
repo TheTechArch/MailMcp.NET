@@ -2,11 +2,12 @@
 
 Preliminary contracts. Token figures are **estimates** (about 4 characters per token) to be replaced by measurements in MM-011 and MM-024. Limits come from the [protocol analysis](mcp-protocol-analysis.md#clients).
 
-**Pilot (2026-12-14).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search`, `mail_read`, `mail_save_attachments`, `mail_create_draft` and the organizing tools. Not yet built in them:
+**Pilot (2026-12-15).** Built so far: `mail_list_accounts`, `mail_list_folders`, `mail_search`, `mail_read`, `mail_save_attachments`, `mail_create_draft`, the organizing tools and `mail_send_draft`. Not yet built in them:
 - Snippets, folder counts and paging, account status, output schemas, and the `folder_view_limited` warning.
 - `mail_save_attachments`: `detectedType` and progress reports. At most 30 files per call; `remaining` gives a `skip` value per message for the next call. Additional error: `incomplete`. Unknown file types are saved as `.bin`, and a per-account setting for refused types does not exist.
 - `mail_create_draft`: `from`. Attaching needs the separate capability `attach`, and `mail_list_accounts` shows the folder as `attachFrom`. `includeOriginalAttachments` is only for `forward`, needs no capability for files, and leaves out programs and embedded images with a warning. A forward sets `References` but not `In-Reply-To`. At most 20 files and 25 MB together, from both sources. Drafts with files are made one at a time. Forwarded files get their type from the checked file name, not from the sender. Calls that move files may take 4 minutes. Additional errors for files: `outbox_unusable`, `attachment_unreadable`, `too_large`, `incomplete`. Added: `quoteOriginal`, on by default. Recipients given for a reply are added to the original ones. A repeated call returns no recipients or file names, because the journal holds none, but it gives `attachmentCount` and the same warnings again. Recipients are returned as separate `address` and `name`, and the address is never shortened. After `unknown_outcome`, a repeated call only looks for the draft and never saves it again. Additional errors: `draft_refused`, `journal_unusable`.
 - Organizing: `mail_set_flags`, `mail_move`, `mail_create_folder` and `mail_trash` are built. Results are under `items`, each explanation once under `explanations`. If nothing was done for one common reason, the call is an error. `mail_trash` also accepts drafts this server made and nobody has changed, so `mail_replace_draft` is not needed: create a new draft, then trash the old one. The special folders are named by the server or confirmed in the terminal, and folders inside them are protected too. A draft counts as ours only if the server named it when it was saved, wherever it now appears. Moves stop with `folders_changed` when a confirmed folder is gone, cannot be opened, has another UIDVALIDITY than when it was confirmed (a new folder with the old name), or was confirmed by an earlier version, and when the server names another Trash or Trash lies in or is marked as another special folder. A folder cannot be created under the name of a confirmed folder. Folders called Outbox are never targets. Emails can only be moved from folders that `mail_list_folders` shows. An outcome is `done`, `failed`, `copied_not_removed` or `unknown`; after an interruption it is never `failed` merely because the original is still there. `done` needs evidence: the new place named by the server, or the marks read back. A refused native MOVE, a message that vanished without a named new place, and a copy that could not be found again are `unknown` (code `copy_not_confirmed` for the last). Additional errors: `read_only_folder`, `draft_not_ours`, `folders_changed`. `mail_find_unanswered` is not built.
+- Sending: `mail_send_draft` is built as described [below](#mail_send_draft). `mail_list_accounts` shows the allowed recipients as `sendTo`.
 - All networked tools: additional error `server_refused`.
 
 Calls for one account share one connection, and moving attachments uses a second one.
@@ -276,10 +277,11 @@ Example: `{ "refs": ["press.7k2f9q:INBOX:1718000000:4711"] }`
 |---|---|
 | Description for the AI | Ask the user to approve sending a draft that you created. It is sent only if they accept. |
 | Input | `draftId` |
-| Output | `outcome` (`accepted`, `not_sent`, `unknown`), `reason?`, `messageId`, `sentCopy` (`saved`, `by_server`, `failed`, `unknown`), `matchingSentCopyFound?` (a hint after `unknown`, never proof) |
+| Output | `outcome` (`accepted`, `not_sent`, `unknown`), `reason?`, `nextStep?`, `messageId?`, `sentCopy?` (`saved`, `by_server`, `failed`, `unknown`), `draft?` (`moved_to_trash`, `still_in_drafts`), `repeated?`, `untrusted.notAllowed?` (refused recipients). Not built: a search in Sent after `unknown` |
 | Side effects | Sends one email |
 | Repeated calls | After `accepted` or `unknown`: returns that outcome and sends nothing. After `not_sent`: a new attempt with a new approval. After a decline: refused for one hour |
-| Extra errors | `recipient_not_allowed`, `quota_reached`, `approval_limit`, `approval_unavailable`, `approval_declined`, `draft_changed`, `draft_not_ours` |
+| Reasons for `not_sent` | `recipient_not_allowed`, `approval_declined`, `approval_cancelled`, `recipient_refused`, `sender_refused`, `server_refused`, `too_large`, `auth_required`, `tls_failed`, `network`, `timeout`, `no_outgoing_server`, `not_permitted`, `busy` |
+| Extra errors, nothing sent | `too_many_recipients`, `quota_reached`, `approval_limit`, `approval_unavailable`, `approval_expired`, `approval_declined` (again within an hour), `draft_changed`, `draft_not_ours`, `send_log_unusable` |
 | Security | SEC-15, SEC-17, SEC-18, SEC-19, SEC-25. Marked `anthropic/requiresUserInteraction` |
 
 ```mermaid
@@ -290,10 +292,10 @@ sequenceDiagram
   participant P as Provider
   AI->>S: mail_send_draft (draftId)
   S->>S: Load draft, compare with journal, check allowlist and quota
-  S-->>C: Input required: account, recipients, subject, attachments
+  S-->>C: Input required: recipients, account, subject, attachments, text
   C->>C: Person chooses
   C->>S: Same call with the answer
-  S->>S: Verify protected state, hash and expiry, use up the number, write journal
+  S->>S: Use up the key, read the draft again, compare the hash, check allowlist and quota, write the list
   S->>P: SMTP submission
   P-->>S: Reply
   S-->>AI: accepted, not_sent or unknown

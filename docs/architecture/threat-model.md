@@ -70,6 +70,11 @@ A move that has begun is finished when the user withdraws the permission during 
 
 Known limits, accepted for now:
 
+- **Sending.** An approval can be given by a hook, a client setting or another program, so it proves nothing. A misled assistant can then send to the allowed recipients, within the limits. A whole domain on the list makes that larger. The list of allowed recipients is visible to the assistant.
+- The list of sent emails is encrypted for the Windows user and checked against an older copy, as the vault is. A program running as the user can still change both. The list of drafts is a plain file: a program that can write files could register another message in Drafts as ours, but it is still shown in full, and only goes to allowed recipients.
+- Text over 6000 characters is cut in the question, which says so at the top of the text. How a client shows a long question is not in our control.
+- A draft that stays in Drafts after sending can be sent again by hand.
+- When the program ends between the hand-over and noting the answer, the email counts as possibly sent, although it may not have been.
 - A confirmed folder is recognized by its path and UIDVALIDITY. A server that keeps the UIDVALIDITY when a folder is deleted and made again under the same name would not be noticed. Without server marks, a localized "All Mail" folder and a folder for outgoing mail under another name than Outbox are not recognized. Courier's `XCOURIEROUTBOX` capability is not read, because MailKit does not show unknown capabilities.
 - Drafts outside the Drafts folder are recognized by the `\Draft` mark when the email is looked at. A mail program that sets the mark a moment later, or a folder that shows drafts without the mark, is not covered.
 - Allowing `organize` or `trash` asks for all special folders again. If a confirmed drafts folder is gone, the answer becomes the folder where new drafts are saved. Two terminal windows changing the same account at once can overwrite each other's folder choices.
@@ -128,7 +133,8 @@ These remain after all controls. State them in the README in plain words.
 9. **A repository can run programs as you** if your AI client loads its MCP configuration. Claude Code documents that it does so without asking in `-p`, SDK and cloud sessions. Such a program can read the credential store or start this server with the permissions you granted. Storing settings with the password does not prevent this. Do not run agents unattended in repositories you do not trust.
 10. **An agent that can write files controls the outbox folder.** It can place any file there and attach it to a draft. The folder is recognized by its real path, so swapping in another drive with the same letter and folder name is not noticed.
 11. **Accounts used in one conversation are not separated from each other.** The assistant can carry text from one to another, through a search or a draft. For accounts that must stay apart, configure a separate server with `--account` for each, and use them in different conversations.
-12. **A few mail servers act on saved messages.** A server rule, or a special folder as in Courier, could forward a saved draft.
+12. **Sending goes out in your name.** Once allowed, a misled assistant together with an automatic approval can write to the recipients on your list.
+13. **A few mail servers act on saved messages.** A server rule, or a special folder as in Courier, could forward a saved draft.
 
 ## Local and hosted servers compared
 
