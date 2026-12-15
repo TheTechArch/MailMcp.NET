@@ -11,6 +11,8 @@ public enum Capability
     Download = 2,
     Draft = 4,
     Attach = 8,
+    Organize = 16,
+    Trash = 32,
 }
 
 /// <summary>Both modes are encrypted. There is deliberately no plaintext or "automatic" choice (SEC-07).</summary>
@@ -49,8 +51,24 @@ public sealed partial record Account
     /// <summary>Confirmed by the user, because some servers act on messages saved in certain folders.</summary>
     public string? DraftsFolder { get; init; }
 
+    // The special folders, as the server named them or the user confirmed them. Moves depend on them.
+
+    public string? SentFolder { get; init; }
+    public string? JunkFolder { get; init; }
+    public string? TrashFolder { get; init; }
+    public string? ArchiveFolder { get; init; }
+
+    /// <summary>
+    /// The UIDVALIDITY of each confirmed folder when the user confirmed it, by path. A folder made again under the same
+    /// name gets a new one, so a renamed special folder cannot be replaced by an ordinary one without notice.
+    /// </summary>
+    public IReadOnlyDictionary<string, uint>? FolderValidity { get; init; }
+
     /// <summary>Only files directly in here can be attached to drafts. The real path, after all links.</summary>
     public string? OutboxFolder { get; init; }
+
+    /// <summary>The folders whose purpose the user confirmed, and which are therefore protected.</summary>
+    public IEnumerable<string> ConfirmedFolders() => new[] { DraftsFolder, SentFolder, JunkFolder, TrashFolder }.OfType<string>();
 
     public static bool IsValidAlias(string? value) => value is not null && AliasPattern().IsMatch(value);
 

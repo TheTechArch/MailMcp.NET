@@ -5,10 +5,13 @@ namespace MailMcp.Policy;
 
 /// <summary>A draft we saved or were about to save. Holds no addresses, names, subject or text, only a hash of the request.</summary>
 /// <param name="Saved">False from just before saving until the mail server has confirmed it.</param>
+/// <param name="RefFromSaving">
+/// The server named the message when it saved it. A reference found later by its Message-ID may be a version the user has edited.
+/// </param>
 /// <param name="Warnings">Our own sentences, so that a repeated call can give them again. Missing in older entries.</param>
 public sealed record JournalEntry(
     string AccountTag, string RequestId, string RequestHash, string DraftId, string MessageId, string Folder,
-    DateTimeOffset Created, bool Saved, string? Ref, IReadOnlyList<string>? Warnings = null, int FileCount = 0);
+    DateTimeOffset Created, bool Saved, string? Ref, IReadOnlyList<string>? Warnings = null, int FileCount = 0, bool RefFromSaving = false);
 
 /// <summary>
 /// Remembers drafts across calls, processes and restarts, so repeating a request never gives a second one
@@ -22,6 +25,10 @@ public sealed class Journal(string folder)
 
     public JournalEntry? Find(string accountTag, string requestId) =>
         Read().FirstOrDefault(e => e.AccountTag == accountTag && e.RequestId == requestId);
+
+    /// <summary>True only for the very message we saved. Editing a draft gives it a new reference.</summary>
+    public bool IsOwnDraft(Mail.MessageRef reference) =>
+        reference.ToString() is var text && Read().Any(e => e.Saved && e.RefFromSaving && e.AccountTag == reference.Tag && e.Ref == text);
 
     /// <summary>Adds the entry, unless another process has just added one for the same request.</summary>
     public bool TryAdd(JournalEntry entry)

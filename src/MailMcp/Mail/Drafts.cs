@@ -144,7 +144,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, At
                     throw new MailError("draft_refused", "The mail server did not accept the draft. The mailbox may be full, or the attachments may be too large for it.", e);
                 }
 
-                entry = entry with { Saved = true, Ref = uid is { } reported ? RefFor(account, entry, reported) : null };
+                entry = entry with { Saved = true, Ref = uid is { } reported ? RefFor(account, entry, reported) : null, RefFromSaving = uid is not null };
                 journal.Replace(entry);
                 if (entry.Ref is null)
                 {

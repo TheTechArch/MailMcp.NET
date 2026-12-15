@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 using MimeKit;
 
 namespace MailMcp.Tests;
@@ -25,6 +26,20 @@ public sealed class FakeFolder(string attributes = "\\HasNoChildren")
     public string Attributes { get; } = attributes;
     public uint UidValidity { get; set; } = 1000;
     public List<FakeMessage> Messages { get; } = [];
+
+    /// <summary>Marks that can be changed here. Null: the server does not say.</summary>
+    public string? PermanentFlags { get; set; } = "\\Seen \\Flagged \\Deleted \\Answered \\Draft \\*";
+
+    private uint _highest;
+
+    /// <summary>A number is never used twice, not even after the message is gone.</summary>
+    public uint NextUid => (_highest = Math.Max(_highest, Messages.Select(m => m.Uid).DefaultIfEmpty().Max())) + 1;
+
+    public void Remove(FakeMessage message)
+    {
+        _ = NextUid;
+        Messages.Remove(message);
+    }
 }
 
 /// <summary>
@@ -53,6 +68,37 @@ public sealed class FakeImapServer : IAsyncDisposable
     public bool LoseAppendAnswer { get; set; }
 
     public bool RefuseAppend { get; set; }
+
+    public bool UidPlus { get; set; } = true;
+    public bool Move { get; set; }
+
+    /// <summary>Carries out the command and then drops the connection.</summary>
+    public string? LoseAnswerOn { get; set; }
+
+    /// <summary>Answers NO and does nothing.</summary>
+    public string? RefuseOn { get; set; }
+
+    public bool SelectIsReadOnly { get; set; }
+
+    /// <summary>Moves only the first of several messages and then refuses.</summary>
+    public bool MoveStopsHalfway { get; set; }
+
+    public char Separator { get; set; } = '/';
+
+    /// <summary>Where the user's folders are, such as <c>INBOX.</c> with some servers.</summary>
+    public string Prefix { get; set; } = "";
+
+    /// <summary>Some servers do not say which number a copy got.</summary>
+    public bool ReportCopiedUids { get; set; } = true;
+
+    /// <summary>Names a message that was not asked for as the source of the first copy, like a faulty server.</summary>
+    public bool NameWrongSource { get; set; }
+
+    /// <summary>Says during COPY that it no longer offers UIDPLUS.</summary>
+    public bool ForgetUidPlusOnCopy { get; set; }
+
+    /// <summary>Messages removed for good by a command that clears out everything marked as deleted.</summary>
+    public List<uint> ClearedOut { get; } = [];
 
     /// <summary>Claims this range of matches in a few bytes.</summary>
     public string? CompactSearchResult { get; set; }
@@ -132,9 +178,10 @@ public sealed class FakeImapServer : IAsyncDisposable
 
         async Task Send(string text) => await stream.WriteAsync((Utf8Structure ? Encoding.UTF8 : Encoding.Latin1).GetBytes(text));
 
-        var capabilities = (CompactSearchResult is null ? "" : "ESEARCH ") + "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE UIDPLUS AUTH=PLAIN SASL-IR";
+        var capabilities = (CompactSearchResult is null ? "" : "ESEARCH ") + "IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE AUTH=PLAIN SASL-IR" + (UidPlus ? " UIDPLUS" : "") + (Move ? " MOVE" : "");
         await Send($"* OK [CAPABILITY {capabilities}] ready\r\n");
         FakeFolder? open = null;
+        var writable = false;
 
         while (await ReadCommandAsync(stream, Send) is { } line)
         {
@@ -169,6 +216,31 @@ public sealed class FakeImapServer : IAsyncDisposable
                 }
             }
 
+            if (RefuseOn == verb)
+            {
+                await Send($"{tag} NO server-text-marker\r\n");
+                continue;
+            }
+
+            if (LoseAnswerOn == verb)
+            {
+                LoseAnswerOn = null;
+                await ChangeAsync(tag, verb, rest, open!, _ => Task.CompletedTask);
+                return;
+            }
+
+            if (verb is "UID STORE" or "UID COPY" or "UID MOVE" or "UID EXPUNGE" or "EXPUNGE" or "CREATE" or "SUBSCRIBE")
+            {
+                if (!writable && verb is "UID STORE" or "UID MOVE" or "UID EXPUNGE" or "EXPUNGE")
+                {
+                    await Send($"{tag} NO the folder is open for reading only\r\n");
+                    continue;
+                }
+
+                await ChangeAsync(tag, verb, rest, open!, Send);
+                continue;
+            }
+
             switch (verb)
             {
                 case "CAPABILITY":
@@ -179,22 +251,32 @@ public sealed class FakeImapServer : IAsyncDisposable
                     await Send(given == $"\0{User}\0{Password}" ? $"{tag} OK signed in\r\n" : $"{tag} NO [AUTHENTICATIONFAILED] server-text-marker\r\n");
                     break;
                 case "NAMESPACE":
-                    await Send($"* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n{tag} OK done\r\n");
+                    await Send($"* NAMESPACE ((\"{Prefix}\" \"{Separator}\")) NIL NIL\r\n{tag} OK done\r\n");
                     break;
                 case "LIST":
                     await ListAsync(tag, rest, Send);
                     break;
-                case "EXAMINE":
-                    var name = rest.Split(" (")[0].Trim('"');
+                case "EXAMINE" or "SELECT":
+                    writable = verb == "SELECT" && !SelectIsReadOnly;
+                    var name = Decode(rest.Split(" (")[0].Trim('"'));
+                    name = name.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : name;
                     if (Folders.TryGetValue(name, out open))
                     {
-                        await Send($"* FLAGS (\\Seen \\Flagged)\r\n* {open.Messages.Count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {open.UidValidity}] ok\r\n* OK [UIDNEXT {open.Messages.Select(m => m.Uid).DefaultIfEmpty().Max() + 1}] ok\r\n{tag} OK [READ-ONLY] done\r\n");
+                        var permanent = open.PermanentFlags is { } flags ? $"* OK [PERMANENTFLAGS ({(writable ? flags : "")})] ok\r\n" : "";
+                        await Send($"* FLAGS (\\Seen \\Flagged \\Deleted \\Answered \\Draft)\r\n{permanent}* {open.Messages.Count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {open.UidValidity}] ok\r\n* OK [UIDNEXT {open.NextUid}] ok\r\n{tag} OK [{(writable ? "READ-WRITE" : "READ-ONLY")}] done\r\n");
                     }
                     else
                     {
                         await Send($"{tag} NO no such folder\r\n");
                     }
 
+                    break;
+                case "STATUS":
+                    var asked = Decode(Words(rest)[0]);
+                    asked = asked.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : asked;
+                    await Send(Folders.TryGetValue(asked, out var status) && !status.Attributes.Contains("\\Noselect")
+                        ? $"* STATUS \"{Encode(asked)}\" (UIDVALIDITY {status.UidValidity})\r\n{tag} OK done\r\n"
+                        : $"{tag} NO no such folder\r\n");
                     break;
                 case "UID SEARCH":
                     if (CompactSearchResult is not null)
@@ -213,14 +295,14 @@ public sealed class FakeImapServer : IAsyncDisposable
                     break;
                 case "APPEND":
                     var first = rest.IndexOf(") \"", StringComparison.Ordinal);
-                    var target = Folders[rest.Split(" (")[0].Trim('"')];
+                    var target = Folders[Decode(rest.Split(" (")[0].Trim('"'))];
                     if (RefuseAppend)
                     {
                         await Send($"{tag} NO server-text-marker\r\n");
                         break;
                     }
 
-                    var uid = target.Messages.Select(m => m.Uid).DefaultIfEmpty().Max() + 1;
+                    var uid = target.NextUid;
                     target.Messages.Add(new FakeMessage { Uid = uid, Raw = rest[(first + 3)..rest.LastIndexOf('"')], Flags = [.. rest[(rest.IndexOf('(') + 1)..first].Split(' ')] });
                     if (LoseAppendAnswer)
                     {
@@ -231,6 +313,15 @@ public sealed class FakeImapServer : IAsyncDisposable
                     await Send(ReportAppendedUid ? $"{tag} OK [APPENDUID {target.UidValidity} {uid}] done\r\n" : $"{tag} OK done\r\n");
                     break;
                 case "UNSELECT" or "CLOSE":
+                    if (verb == "CLOSE" && writable)
+                    {
+                        foreach (var message in open!.Messages.Where(m => m.Flags.Contains("\\Deleted")).ToList())
+                        {
+                            ClearedOut.Add(message.Uid);
+                            open.Remove(message);
+                        }
+                    }
+
                     open = null;
                     await Send($"{tag} OK done\r\n");
                     break;
@@ -247,19 +338,106 @@ public sealed class FakeImapServer : IAsyncDisposable
         }
     }
 
+    private async Task ChangeAsync(string tag, string verb, string rest, FakeFolder open, Func<string, Task> send)
+    {
+        if (verb == "CREATE")
+        {
+            var name = Decode(rest.Split(" (")[0].Trim('"'));
+            await send(Folders.TryAdd(name, new FakeFolder()) ? $"{tag} OK done\r\n" : $"{tag} NO exists\r\n");
+            return;
+        }
+
+        if (verb == "SUBSCRIBE")
+        {
+            await send($"{tag} OK done\r\n");
+            return;
+        }
+
+        var words = rest.Split(' ', 3);
+        var chosen = verb == "EXPUNGE" ? [.. open.Messages] : open.Messages.Where(m => InSet(m.Uid, words[0])).ToList();
+        var removed = new StringBuilder();
+        void Remove(FakeMessage message)
+        {
+            removed.Append($"* {open.Messages.IndexOf(message) + 1} EXPUNGE\r\n");
+            open.Remove(message);
+        }
+
+        switch (verb)
+        {
+            case "UID STORE":
+                foreach (var flag in words[2].Trim('(', ')').Split(' '))
+                {
+                    chosen.ForEach(m => _ = words[1].StartsWith('+') ? m.Flags.Add(flag) : m.Flags.Remove(flag));
+                }
+
+                await send($"{tag} OK done\r\n");
+                break;
+            case "UID COPY" or "UID MOVE":
+                if (!Folders.TryGetValue(Decode(rest[(words[0].Length + 1)..].Trim('"')), out var target))
+                {
+                    await send($"{tag} NO [TRYCREATE] no such folder\r\n");
+                    break;
+                }
+
+                var halfway = verb == "UID MOVE" && MoveStopsHalfway;
+                chosen = halfway ? [.. chosen.Take(1)] : chosen;
+                var next = target.NextUid;
+                var map = chosen.Select((m, i) => (Old: m.Uid, New: next + (uint)i)).ToList();
+                target.Messages.AddRange(chosen.Zip(map, (m, n) => new FakeMessage { Uid = n.New, Raw = m.Raw, Received = m.Received, Flags = [.. m.Flags] }));
+                var sources = map.Select((m, i) => i == 0 && NameWrongSource ? m.Old + 100 : m.Old);
+                var code = ReportCopiedUids && map.Count > 0 ? $"[COPYUID {target.UidValidity} {string.Join(',', sources)} {string.Join(',', map.Select(m => m.New))}] " : "";
+                if (verb == "UID MOVE")
+                {
+                    chosen.ForEach(Remove);
+                    if (halfway)
+                    {
+                        await send($"{removed}{tag} NO stopped\r\n");
+                        break;
+                    }
+
+                    await send($"* OK {code}moved\r\n{removed}{tag} OK done\r\n");
+                }
+                else
+                {
+                    var forget = ForgetUidPlusOnCopy ? "* CAPABILITY IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE AUTH=PLAIN SASL-IR\r\n" : "";
+                    await send($"{forget}{tag} OK {code}done\r\n");
+                }
+
+                break;
+            default:
+                var marked = chosen.Where(m => m.Flags.Contains("\\Deleted")).ToList();
+                if (verb == "EXPUNGE")
+                {
+                    ClearedOut.AddRange(marked.Select(m => m.Uid));
+                }
+
+                marked.ForEach(Remove);
+                await send($"{removed}{tag} OK done\r\n");
+                break;
+        }
+    }
+
     private async Task ListAsync(string tag, string rest, Func<string, Task> send)
     {
-        var pattern = rest.Split(' ').Select(p => p.Trim('"')).Last(p => !p.StartsWith('(') && !p.EndsWith(')') && p != "RETURN");
+        var pattern = Decode(Words(rest.Split(" RETURN ")[0])[^1]);
+        var match = "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("%", $"[^{Regex.Escape(Separator.ToString())}]*") + "$";
         foreach (var (name, folder) in Folders)
         {
-            if (pattern is "*" or "%" || pattern.Equals(name, StringComparison.OrdinalIgnoreCase))
+            if (Regex.IsMatch(name, match, name == "INBOX" ? RegexOptions.IgnoreCase : RegexOptions.None))
             {
-                await send($"* LIST ({folder.Attributes}) \"/\" \"{name}\"\r\n");
+                await send($"* LIST ({folder.Attributes}) \"{Separator}\" \"{Encode(name)}\"\r\n");
             }
         }
 
         await send($"{tag} OK done\r\n");
     }
+
+    /// <summary>Folder names travel in their own encoding: &amp; starts a piece of changed Base64 (RFC 3501, 5.1.3).</summary>
+    private static string Encode(string name) => Regex.Replace(name, "&|[^ -~]+", m => m.Value == "&" ? "&-"
+        : "&" + Convert.ToBase64String(Encoding.BigEndianUnicode.GetBytes(m.Value)).TrimEnd('=').Replace('/', ',') + "-");
+
+    private static string Decode(string name) => Regex.Replace(name, "&([^-]*)-", m => m.Groups[1].Length == 0 ? "&"
+        : Encoding.BigEndianUnicode.GetString(Convert.FromBase64String(m.Groups[1].Value.Replace(',', '/').PadRight((m.Groups[1].Length + 3) / 4 * 4, '='))));
 
     /// <summary>Reads one command with its literals, which are put back as quoted strings.</summary>
     private static async Task<string?> ReadCommandAsync(Stream stream, Func<string, Task> send)
