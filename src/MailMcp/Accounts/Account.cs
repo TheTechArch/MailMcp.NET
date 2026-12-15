@@ -23,6 +23,28 @@ public enum TlsMode
 }
 
 /// <summary>
+/// UIDVALIDITY by folder path. Equal when the content is equal: accounts are compared to notice changes, and every read
+/// of the vault gives new objects.
+/// </summary>
+public sealed class FolderMarks : Dictionary<string, uint>, IEquatable<FolderMarks>
+{
+    public FolderMarks()
+    {
+    }
+
+    public FolderMarks(IEnumerable<KeyValuePair<string, uint>> marks) : base(marks)
+    {
+    }
+
+    public bool Equals(FolderMarks? other) =>
+        other is not null && Count == other.Count && this.All(m => other.TryGetValue(m.Key, out var value) && value == m.Value);
+
+    public override bool Equals(object? obj) => Equals(obj as FolderMarks);
+
+    public override int GetHashCode() => this.Aggregate(Count, (hash, mark) => hash ^ HashCode.Combine(mark.Key, mark.Value));
+}
+
+/// <summary>
 /// One mailbox: where the secret goes and what may be done with it, kept together with the secret (ADR-0008).
 /// </summary>
 public sealed partial record Account
@@ -62,7 +84,7 @@ public sealed partial record Account
     /// The UIDVALIDITY of each confirmed folder when the user confirmed it, by path. A folder made again under the same
     /// name gets a new one, so a renamed special folder cannot be replaced by an ordinary one without notice.
     /// </summary>
-    public IReadOnlyDictionary<string, uint>? FolderValidity { get; init; }
+    public FolderMarks? FolderValidity { get; init; }
 
     /// <summary>Only files directly in here can be attached to drafts. The real path, after all links.</summary>
     public string? OutboxFolder { get; init; }

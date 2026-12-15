@@ -3,6 +3,7 @@ using System.Text;
 using MailMcp.Accounts;
 using MailMcp.Content;
 using MailMcp.Mail;
+using MailMcp.Policy;
 
 [assembly: Xunit.v3.Parallelization(Mode = Xunit.Sdk.ParallelMode.None)]
 
@@ -145,6 +146,25 @@ public sealed class VaultTests : IDisposable
         Assert.DoesNotContain("marker", Encoding.UTF8.GetString(File.ReadAllBytes(VaultFile)));
         Assert.Equal(["vault.bin", "vault.lock"], Directory.GetFiles(_folder).Select(f => Path.GetFileName(f)!).Order());
         Assert.DoesNotContain("marker", Sample("work").ToString());
+    }
+
+    [Fact]
+    public void Confirmed_folders_survive_saving_and_do_not_look_like_a_change()
+    {
+        Vault().Update(_ => [Sample("work") with
+        {
+            Capabilities = Capability.Organize, TrashFolder = "Trash", FolderValidity = new FolderMarks { ["Trash"] = 7, ["Sent"] = 8 },
+        }]);
+
+        Assert.Equal(["vault.bin", "vault.lock"], Directory.GetFiles(_folder).Select(f => Path.GetFileName(f)!).Order());
+        Assert.Equal(Vault().Load().Accounts[0], Vault().Load().Accounts[0]);
+        Assert.Equal(Vault().Load().Accounts[0].GetHashCode(), Vault().Load().Accounts[0].GetHashCode());
+
+        var grant = new Gate(Vault()).Demand("work", Capability.Organize);
+        grant.Recheck();
+
+        Vault().Update(all => [all[0] with { FolderValidity = new FolderMarks { ["Trash"] = 9, ["Sent"] = 8 } }]);
+        Assert.Equal("busy", Assert.Throws<MailError>(grant.Recheck).Code);
     }
 
     [Fact]

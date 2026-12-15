@@ -57,7 +57,7 @@ public sealed class OrganizeTests : IAsyncDisposable
         account ??= Account();
         account = account.FolderValidity is not null ? account : account with
         {
-            FolderValidity = account.ConfirmedFolders().Where(_mail.Folders.ContainsKey).ToDictionary(p => p, p => _mail.Folders[p].UidValidity),
+            FolderValidity = new FolderMarks(account.ConfirmedFolders().Where(_mail.Folders.ContainsKey).ToDictionary(p => p, p => _mail.Folders[p].UidValidity)),
         };
         return Session.StartAsync([account], journalFolder: Path.Combine(_root, "journal"));
     }
@@ -810,8 +810,8 @@ public sealed class OrganizeTests : IAsyncDisposable
     [Fact]
     public void Confirming_some_folders_keeps_what_is_known_of_the_others()
     {
-        var saved = Account() with { FolderValidity = new Dictionary<string, uint> { ["Drafts"] = 1, ["Trash"] = 2 } };
-        var merged = AccountCommands.Merge(saved, saved with { FolderValidity = new Dictionary<string, uint> { ["Trash"] = 3 } }, Capability.Trash);
+        var saved = Account() with { FolderValidity = new FolderMarks { ["Drafts"] = 1, ["Trash"] = 2 } };
+        var merged = AccountCommands.Merge(saved, saved with { FolderValidity = new FolderMarks { ["Trash"] = 3 } }, Capability.Trash);
         Assert.Equal([("Drafts", 1u), ("Trash", 3u)], merged.FolderValidity!.OrderBy(p => p.Key).Select(p => (p.Key, p.Value)));
     }
 
@@ -821,7 +821,7 @@ public sealed class OrganizeTests : IAsyncDisposable
         // A host without special folder marks. The user's Trash is renamed, and a new folder takes the old name.
         _mail.Folders["Trash"] = new FakeFolder { UidValidity = 7000 };
         _mail.Folders["Bin"] = new FakeFolder();
-        await using var session = await StartAsync(Account() with { FolderValidity = new Dictionary<string, uint> { ["Drafts"] = _mail.Folders["Drafts"].UidValidity, ["Trash"] = 1 } });
+        await using var session = await StartAsync(Account() with { FolderValidity = new FolderMarks { ["Drafts"] = _mail.Folders["Drafts"].UidValidity, ["Trash"] = 1 } });
 
         Assert.Equal("folders_changed", await session.ErrorAsync("mail_move", Move(session, "Bin", 1)));
         Assert.Equal("folders_changed", await session.ErrorAsync("mail_trash", Refs(session, 1)));
@@ -831,7 +831,7 @@ public sealed class OrganizeTests : IAsyncDisposable
     [Fact]
     public async Task Folders_confirmed_by_an_earlier_version_must_be_confirmed_again()
     {
-        await using var session = await StartAsync(Account() with { FolderValidity = new Dictionary<string, uint>() });
+        await using var session = await StartAsync(Account() with { FolderValidity = new FolderMarks() });
         Assert.Equal("folders_changed", await session.ErrorAsync("mail_move", Move(session, "Press", 1)));
         Assert.Equal(4, Uids("INBOX").Length);
     }

@@ -158,7 +158,7 @@ internal sealed class AccountCommands(IVault vault)
 
             // What was found out now counts; what another command noted for other folders stays.
             FolderValidity = answered.FolderValidity is { } found
-                ? new Dictionary<string, uint>((saved.FolderValidity ?? new Dictionary<string, uint>()).Where(p => !found.ContainsKey(p.Key)).Concat(found))
+                ? new FolderMarks((saved.FolderValidity ?? []).Where(p => !found.ContainsKey(p.Key)).Concat(found))
                 : saved.FolderValidity,
         };
         return capability switch

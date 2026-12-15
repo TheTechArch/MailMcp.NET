@@ -13,7 +13,9 @@ namespace MailMcp.Tests;
 public sealed class MemoryVault : IVault
 {
     public List<Account> Accounts { get; } = [];
-    public VaultData Load() => new(1, [.. Accounts]);
+    
+    /// <summary>New objects every time, as from the real vault. Otherwise a field that is compared by reference looks fine here.</summary>
+    public VaultData Load() => JsonSerializer.Deserialize<VaultData>(JsonSerializer.SerializeToUtf8Bytes(new VaultData(1, Accounts)))!;
 
     public void Update(Func<IReadOnlyList<Account>, IReadOnlyList<Account>> change)
     {

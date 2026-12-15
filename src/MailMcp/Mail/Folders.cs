@@ -1,5 +1,6 @@
 using MailKit;
 using MailKit.Net.Imap;
+using MailMcp.Accounts;
 
 namespace MailMcp.Mail;
 
@@ -63,9 +64,9 @@ internal static class Folders
     }
 
     /// <summary>The UIDVALIDITY of each of these folders that can be opened. One that cannot is left out.</summary>
-    public static async Task<Dictionary<string, uint>> ValidityAsync(ImapClient client, IEnumerable<string> paths, CancellationToken ct)
+    public static async Task<FolderMarks> ValidityAsync(ImapClient client, IEnumerable<string> paths, CancellationToken ct)
     {
-        var found = new Dictionary<string, uint>();
+        var found = new FolderMarks();
         foreach (var path in paths.Distinct())
         {
             try
