@@ -91,6 +91,12 @@ public sealed class FakeImapServer : IAsyncDisposable
     /// <summary>Some servers do not say which number a copy got.</summary>
     public bool ReportCopiedUids { get; set; } = true;
 
+    /// <summary>Names a message that was not asked for as the source of the first copy, like a faulty server.</summary>
+    public bool NameWrongSource { get; set; }
+
+    /// <summary>Says during COPY that it no longer offers UIDPLUS.</summary>
+    public bool ForgetUidPlusOnCopy { get; set; }
+
     /// <summary>Messages removed for good by a command that clears out everything marked as deleted.</summary>
     public List<uint> ClearedOut { get; } = [];
 
@@ -265,6 +271,13 @@ public sealed class FakeImapServer : IAsyncDisposable
                     }
 
                     break;
+                case "STATUS":
+                    var asked = Decode(Words(rest)[0]);
+                    asked = asked.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : asked;
+                    await Send(Folders.TryGetValue(asked, out var status) && !status.Attributes.Contains("\\Noselect")
+                        ? $"* STATUS \"{Encode(asked)}\" (UIDVALIDITY {status.UidValidity})\r\n{tag} OK done\r\n"
+                        : $"{tag} NO no such folder\r\n");
+                    break;
                 case "UID SEARCH":
                     if (CompactSearchResult is not null)
                     {
@@ -371,7 +384,8 @@ public sealed class FakeImapServer : IAsyncDisposable
                 var next = target.NextUid;
                 var map = chosen.Select((m, i) => (Old: m.Uid, New: next + (uint)i)).ToList();
                 target.Messages.AddRange(chosen.Zip(map, (m, n) => new FakeMessage { Uid = n.New, Raw = m.Raw, Received = m.Received, Flags = [.. m.Flags] }));
-                var code = ReportCopiedUids && map.Count > 0 ? $"[COPYUID {target.UidValidity} {string.Join(',', map.Select(m => m.Old))} {string.Join(',', map.Select(m => m.New))}] " : "";
+                var sources = map.Select((m, i) => i == 0 && NameWrongSource ? m.Old + 100 : m.Old);
+                var code = ReportCopiedUids && map.Count > 0 ? $"[COPYUID {target.UidValidity} {string.Join(',', sources)} {string.Join(',', map.Select(m => m.New))}] " : "";
                 if (verb == "UID MOVE")
                 {
                     chosen.ForEach(Remove);
@@ -385,7 +399,8 @@ public sealed class FakeImapServer : IAsyncDisposable
                 }
                 else
                 {
-                    await send($"{tag} OK {code}done\r\n");
+                    var forget = ForgetUidPlusOnCopy ? "* CAPABILITY IMAP4rev1 LITERAL+ NAMESPACE SPECIAL-USE AUTH=PLAIN SASL-IR\r\n" : "";
+                    await send($"{forget}{tag} OK {code}done\r\n");
                 }
 
                 break;

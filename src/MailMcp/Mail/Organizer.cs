@@ -23,8 +23,10 @@ public sealed class Organizer(Connections connections, Journal journal)
 {
     public const int MaxMessages = 50;
 
-    /// <summary>Received mail put here could pose as the user's own, or would be hidden from them.</summary>
-    private static readonly string[] NeverTarget = ["trash", "junk", "drafts", "sent", "all"];
+    /// <summary>
+    /// Received mail put here could pose as the user's own, would be hidden from them, or could be sent by the server.
+    /// </summary>
+    private static readonly string[] NeverTarget = ["trash", "junk", "drafts", "sent", "all", "outbox"];
 
     private static readonly FetchRequest FlagFields = new(MessageSummaryItems.UniqueId | MessageSummaryItems.Flags);
 
@@ -104,7 +106,8 @@ public sealed class Organizer(Connections connections, Journal journal)
             var previous = (old.HasFlag(MessageFlags.Seen), old.HasFlag(MessageFlags.Flagged));
             if (now is null)
             {
-                return problem is null ? new Change(r, "done", Previous: previous) : new Change(r, "unknown", UnsureMarks(problem), Previous: previous);
+                // The server accepted it, but whether the email still exists and has the marks could not be checked.
+                return new Change(r, "unknown", UnsureMarks(problem), Previous: previous);
             }
 
             return !now.TryGetValue(r.Uid, out var current) ? Gone(r)
@@ -117,15 +120,14 @@ public sealed class Organizer(Connections connections, Journal journal)
     /// <param name="to">A folder path, or the role <c>inbox</c> or <c>archive</c>.</param>
     public async Task<(IReadOnlyList<Change> Changes, string Target)> MoveAsync(Grant grant, IReadOnlyList<MessageRef> refs, string to, CancellationToken ct)
     {
-        var folders = await connections.RunAsync(grant, Folders.ListAsync, ct);
-        var places = new Places(folders, grant.Account);
+        var places = await PlacesAsync(grant, ct);
         places.DemandConfirmed(["drafts", "sent", "junk", "trash"], "organize");
         var target = places.Resolve(to);
         if (NeverTarget.FirstOrDefault(r => places.Is(target, r)) is { } role)
         {
             throw MailError.InvalidArgument(role == "trash"
                 ? "Use mail_trash to move emails to Trash."
-                : "Emails cannot be moved to the folders for junk, drafts, sent or all mail. The user can do that in their mail program.");
+                : "Emails cannot be moved to the folders for junk, drafts, sent, outgoing or all mail. The user can do that in their mail program.");
         }
 
         if (refs.Any(r => places.Is(r.Folder, "drafts") || places.Is(r.Folder, "sent")))
@@ -138,8 +140,8 @@ public sealed class Organizer(Connections connections, Journal journal)
 
     public async Task<(IReadOnlyList<Change> Changes, string Target)> TrashAsync(Grant grant, IReadOnlyList<MessageRef> refs, CancellationToken ct)
     {
-        var folders = await connections.RunAsync(grant, Folders.ListAsync, ct);
-        var places = new Places(folders, grant.Account);
+        var places = await PlacesAsync(grant, ct);
+        var folders = places.All;
         if (grant.Account.TrashFolder is not { } trash || !folders.Any(f => f.Path == trash && f.CanOpen))
         {
             throw new MailError("no_trash_folder",
@@ -151,7 +153,13 @@ public sealed class Organizer(Connections connections, Journal journal)
             throw Places.Changed("Trash", grant.Account, "trash");
         }
 
-        places.DemandConfirmed(["drafts"], "trash");
+        // Received mail must not end up among drafts or sent mail, also when the folder was given another purpose later.
+        if (IsInbox(trash) || NeverTarget.Any(r => r != "trash" && places.Is(trash, r)))
+        {
+            throw Places.Changed("Trash", grant.Account, "trash");
+        }
+
+        places.DemandConfirmed(["drafts", "trash"], "trash");
 
         // An edited draft is a new message with a new reference, so a known reference means that nobody has changed it.
         if (refs.Any(r => places.Is(r.Folder, "drafts") && !journal.IsOwnDraft(r)))
@@ -175,7 +183,7 @@ public sealed class Organizer(Connections connections, Journal journal)
         var begun = false;
         return connections.RunAsync(grant, async (client, token) =>
         {
-            var places = new Places(await Folders.ListAsync(client, token), grant.Account);
+            var places = new Places(await Folders.ListAsync(client, token), grant.Account, new Dictionary<string, uint>());
             var above = parent is null ? null : places.Resolve(parent, mustOpen: false);
             if (above is not null && NeverTarget.Any(r => places.Is(above, r)))
             {
@@ -188,6 +196,12 @@ public sealed class Organizer(Connections connections, Journal journal)
             if (name.Contains(separator) || path.Count(c => c == separator) >= 5)
             {
                 throw InvalidName();
+            }
+
+            if (places.IsConfirmedPath(path))
+            {
+                // A special folder that was renamed must not get an ordinary successor under its old name.
+                throw MailError.InvalidArgument("The user chose a folder of that name for Trash, drafts, sent mail or spam. Choose another name.");
             }
 
             if (places.Find(path) is { } existing)
@@ -232,8 +246,11 @@ public sealed class Organizer(Connections connections, Journal journal)
 
     private Task<IReadOnlyList<Change>> TransferAsync(Grant grant, Places places, IReadOnlyList<MessageRef> refs, string target, CancellationToken ct)
     {
-        // Every result names the old and the new place. An answer that cannot be given must not be found out afterwards.
-        if (refs.Sum(r => Answer.SizeOf(r.ToString()) + Answer.SizeOf(target) + 140) > Answer.MaxBytes - 2500)
+        // An answer that cannot be given must not be found out afterwards. The longest possible one is measured,
+        // with room for explanations.
+        var longest = refs.Select(r => new Change(r, "copied_not_removed", NotRemoved(null),
+            new MessageRef(r.Alias, r.Tag, target, uint.MaxValue, uint.MaxValue).ToString())).ToList();
+        if (Answer.SizeOf(ChangeReport.Build(longest, target)) > Answer.MaxBytes - 3000)
         {
             throw MailError.InvalidArgument("The folder's path is long. Give fewer emails per call.");
         }
@@ -259,6 +276,7 @@ public sealed class Organizer(Connections connections, Journal journal)
         var present = new HashSet<uint>();
         var copies = new Dictionary<uint, string>();
         var drafts = new HashSet<uint>();
+        HashSet<uint>? confirmed = null;
         MailError? problem = null;
         try
         {
@@ -270,12 +288,7 @@ public sealed class Organizer(Connections connections, Journal journal)
                     throw Interrupted(null);
                 }
 
-                if (!client.Capabilities.Contains(ImapCapability.UidPlus))
-                {
-                    // Without it, removing one message would also remove everything others have marked as deleted.
-                    throw new MailError("unsupported_by_server", "This mail server does not offer what is needed to move emails safely. The user can move them in their mail program.");
-                }
-
+                DemandUidPlus(client);
                 var destination = await Folders.FindAsync(client, target, token);
                 var (folder, found) = await OpenAsync(client, path, group, token);
                 try
@@ -298,17 +311,24 @@ public sealed class Organizer(Connections connections, Journal journal)
                         throw new MailError("unsupported_by_server", "Emails cannot be removed from this folder, so they were not copied either.");
                     }
 
+                    DemandUidPlus(client);
                     stage = canMove ? Stage.Moving : Stage.Copying;
                     var map = canMove ? await folder.MoveToAsync(uids, destination, token) : await folder.CopyToAsync(uids, destination, token);
+
+                    // Only what was asked for counts, even if the server names other messages.
                     foreach (var (old, copy) in map ?? UniqueIdMap.Empty)
                     {
-                        copies[old.Id] = new MessageRef(grant.Account.Alias, grant.Account.Tag, target, copy.Validity, copy.Id).ToString();
+                        if (present.Contains(old.Id))
+                        {
+                            copies[old.Id] = new MessageRef(grant.Account.Alias, grant.Account.Tag, target, copy.Validity, copy.Id).ToString();
+                        }
                     }
 
                     if (!canMove)
                     {
                         stage = Stage.Removing;
-                        var copied = await ConfirmedAsync(client, target, map, token);
+                        var copied = await ConfirmedAsync(client, target, map, present, token);
+                        confirmed = [.. copied.Select(u => u.Id)];
                         folder = await Folders.OpenForChangeAsync(client, path, token);
                         if (folder.UidValidity != group[0].UidValidity)
                         {
@@ -318,6 +338,8 @@ public sealed class Organizer(Connections connections, Journal journal)
                         // From here it is finished even if the permission is withdrawn. Stopping would leave doubles.
                         if (copied.Count > 0)
                         {
+                            // Without it, the library would clear out everything marked as deleted.
+                            DemandUidPlus(client);
                             await folder.StoreAsync(copied, new StoreFlagsRequest(StoreAction.Add, MessageFlags.Deleted) { Silent = true }, token);
                             await folder.ExpungeAsync(copied, token);
                         }
@@ -346,7 +368,18 @@ public sealed class Organizer(Connections connections, Journal journal)
         var left = present.Count == 0 || proven ? null : await StillThereAsync(grant, path, group, ct);
         return [.. group.Select(r => drafts.Contains(r.Uid) ? new Change(r, "failed", NotOurs())
             : !present.Contains(r.Uid) ? Gone(r)
+            : confirmed is not null && copies.ContainsKey(r.Uid) && !confirmed.Contains(r.Uid) ? new Change(r, "unknown", NotConfirmed(problem))
             : Judge(r, stage, left?.Contains(r.Uid), copies.GetValueOrDefault(r.Uid), anyNamed: copies.Count > 0, problem))];
+    }
+
+    /// <summary>Checked again before each step: the server can change what it offers during a session.</summary>
+    private static void DemandUidPlus(ImapClient client)
+    {
+        if (!client.Capabilities.Contains(ImapCapability.UidPlus))
+        {
+            // Without it, removing one message would also remove everything others have marked as deleted.
+            throw new MailError("unsupported_by_server", "This mail server does not offer what is needed to move emails safely. The user can move them in their mail program.");
+        }
     }
 
     /// <param name="stillThere">Whether the original is still in its folder. Null when that could not be found out.</param>
@@ -354,9 +387,12 @@ public sealed class Organizer(Connections connections, Journal journal)
     private static Change Judge(MessageRef reference, Stage stage, bool? stillThere, string? copy, bool anyNamed, MailError? problem) => (stage, stillThere) switch
     {
         (Stage.Moving, not true) when copy is not null => new(reference, "done", NewRef: copy),
-        (Stage.Moving, false) when problem is null && !anyNamed => new(reference, "done"),
-        (Stage.Moving or Stage.Copying, true) when problem is null or { Code: "server_refused" } =>
-            new(reference, "failed", problem ?? new MailError("server_refused", "The mail server did not move this email.")),
+
+        // The server said yes to the others and kept this one. A refused move may have left a copy, a refused copy not.
+        (Stage.Moving, true) when problem is null && copy is null => new(reference, "failed", new MailError("server_refused", "The mail server did not move this email.")),
+        (Stage.Copying, true) when problem is { Code: "server_refused" } => new(reference, "failed", problem),
+
+        // Also a message that vanished without the server naming its new place: it may have been removed by someone else.
         (Stage.Moving or Stage.Copying, _) => new(reference, "unknown", Interrupted(problem)),
         (_, false) when copy is not null => new(reference, "done", NewRef: copy),
         (_, true) when copy is null && anyNamed => new(reference, "failed", new MailError("server_refused", "The mail server did not move this email.")),
@@ -370,9 +406,10 @@ public sealed class Organizer(Connections connections, Journal journal)
     /// The originals whose copy really is in the target and not marked as deleted. Another program may have marked the
     /// original at the last moment, and then the copy would be cleared out later.
     /// </summary>
-    private static async Task<List<UniqueId>> ConfirmedAsync(ImapClient client, string target, UniqueIdMap? map, CancellationToken ct)
+    private static async Task<List<UniqueId>> ConfirmedAsync(ImapClient client, string target, UniqueIdMap? map, HashSet<uint> asked, CancellationToken ct)
     {
-        if (map is null || map.Count == 0)
+        // A server that names messages that were not asked for, or one copy twice, is not believed at all.
+        if (map is null || map.Count == 0 || map.Keys.Any(k => !asked.Contains(k.Id)) || map.Values.DistinctBy(v => v.Id).Count() != map.Count)
         {
             return [];
         }
@@ -488,6 +525,19 @@ public sealed class Organizer(Connections connections, Journal journal)
         }
     }
 
+    /// <summary>The folders, and the identity of the confirmed ones, in one go.</summary>
+    private async Task<Places> PlacesAsync(Grant grant, CancellationToken ct)
+    {
+        var account = grant.Account;
+        var (folders, validity) = await connections.RunAsync(grant, async (client, token) =>
+        {
+            var list = await Folders.ListAsync(client, token);
+            var paths = account.ConfirmedFolders().Where(p => list.Any(f => f.Path == p && f.CanOpen));
+            return (list, await Folders.ValidityAsync(client, paths, token));
+        }, ct);
+        return new Places(folders, account, validity);
+    }
+
     private static List<UniqueId> Uids(IReadOnlyList<MessageRef> group) => [.. group.Select(r => new UniqueId(r.UidValidity, r.Uid))];
 
     private static Change Gone(MessageRef reference) => new(reference, "failed", MailError.Stale());
@@ -503,6 +553,9 @@ public sealed class Organizer(Connections connections, Journal journal)
     private static MailError Interrupted(Exception? cause) => new("unknown_outcome",
         "The change was interrupted, or the mail server's answer was incomplete, so it is not certain where this email is. It may be in both folders. Search in both before trying again.", cause);
 
+    private static MailError NotConfirmed(Exception? cause) => new("copy_not_confirmed",
+        "The original was not removed, because its copy could not be found in the target folder afterwards. There may be a copy, or none. Search in both folders and tell the user before trying again.", cause);
+
     private static MailError NotRemoved(Exception? cause) => new("copied_not_removed",
         "The email was copied, but the original could not be removed, so it may be in both folders. Do not repeat the move: that would make another copy. Tell the user.", cause);
 
@@ -510,21 +563,28 @@ public sealed class Organizer(Connections connections, Journal journal)
     /// Which folder is what: as the server says, as the user confirmed, or as the name suggests. For protecting a
     /// folder any of them is enough.
     /// </summary>
-    private sealed class Places(IReadOnlyList<FolderInfo> folders, Account account)
+    /// <param name="validity">The UIDVALIDITY of the confirmed folders now.</param>
+    private sealed class Places(IReadOnlyList<FolderInfo> folders, Account account, IReadOnlyDictionary<string, uint> validity)
     {
+        public IReadOnlyList<FolderInfo> All => folders;
+
         /// <summary>
         /// A confirmed folder that is gone may have been renamed. Under its new name it would no longer be protected.
+        /// One made again under the old name is not the same folder.
         /// </summary>
         public void DemandConfirmed(IEnumerable<string> roles, string permission)
         {
-            if (roles.FirstOrDefault(r => Confirmed(r) is { } path && folders.All(f => f.Path != path)) is { } missing)
+            if (roles.FirstOrDefault(r => Confirmed(r) is { } path && !(validity.TryGetValue(path, out var now)
+                && account.FolderValidity?.TryGetValue(path, out var then) == true && now == then)) is { } changed)
             {
-                throw Changed(missing, account, permission);
+                throw Changed(changed, account, permission);
             }
         }
 
         public static MailError Changed(string role, Account account, string permission) => new("folders_changed",
-            $"The folder the user chose for {role} has been renamed, removed or replaced, so nothing was moved. The user can confirm the folders again in a terminal with: mailmcp account allow {account.Alias} {permission}");
+            $"The folder the user chose for {role} has been renamed, removed or replaced, or was chosen with an earlier version, so nothing was moved. The user can confirm the folders again in a terminal with: mailmcp account allow {account.Alias} {permission}");
+
+        public bool IsConfirmedPath(string path) => account.ConfirmedFolders().Any(p => p.Equals(path, StringComparison.OrdinalIgnoreCase));
 
         private IEnumerable<string> PathsOf(string role) =>
             folders.Where(f => f.MayBe.Contains(role)).Select(f => f.Path).Concat(Confirmed(role) is { } own ? [own] : []);

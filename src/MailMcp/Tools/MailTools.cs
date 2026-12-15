@@ -306,7 +306,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         return Changes(await _organizer.SetFlagsAsync(grant, parsed, read, flagged, ct), null);
     }
 
-    [Description("Move up to 50 emails to another folder, such as the archive, or from junk or Trash back to the inbox. The old refs stop working; use newRef, also for undoing the move. Without newRef, search for the email. To remove emails, use mail_trash.")]
+    [Description("Move up to 50 emails to another folder, such as the archive, or from junk or Trash back to the inbox. The old refs stop working; use newRef. A move can be undone with newRef, except back into junk, drafts or sent mail, which only the user can do in their mail program. Without newRef, search for the email. To remove emails, use mail_trash.")]
     public async Task<CallToolResult> Move(
         [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
         [Description("inbox, archive, or a folder path exactly as in mail_list_folders")] string to,
@@ -317,7 +317,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         return Changes(changes, target);
     }
 
-    [Description("Move up to 50 emails to Trash. The mail host may delete them for good after some time. Only for emails the user wants removed. In the Drafts folder it works only for drafts you made.")]
+    [Description("Move up to 50 emails to Trash. The mail host may delete them for good after some time. Only for emails the user wants removed. In the Drafts folder it works only for drafts you made. A trashed draft cannot be put back into Drafts with these tools; the user can do that in their mail program.")]
     public async Task<CallToolResult> Trash(
         [Description("1 to 50 refs of one account, copied exactly from a search")] string[] refs,
         CancellationToken ct = default)
@@ -345,7 +345,9 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             throw MailError.InvalidArgument($"Give 1 to {Organizer.MaxMessages} refs.");
         }
 
-        List<MessageRef> parsed = [.. refs.Select(MessageRef.Parse).Distinct()];
+        // One message written two ways must not be changed twice.
+        List<MessageRef> parsed = [.. refs.Select(MessageRef.Parse)
+            .Select(r => r.Folder.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? r with { Folder = "INBOX" } : r).Distinct()];
         if (parsed.DistinctBy(r => (r.Alias, r.Tag)).Count() > 1 || Answer.SizeOf(refs) > 8000)
         {
             throw MailError.InvalidArgument("Give refs of one account only, and fewer of them if the folder names are long.");
@@ -362,26 +364,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             throw changes[0].Reason!;
         }
 
-        return Answer.Json(new
-        {
-            movedTo = target,
-            done = changes.Count(c => c.Outcome == "done"),
-            failed = changes.Count(c => c.Outcome == "failed"),
-            uncertain = changes.Count(c => c.Outcome is not ("done" or "failed")),
-            items = changes.Select(c => new
-            {
-                @ref = c.Ref.ToString(),
-                outcome = c.Outcome,
-                code = c.Reason?.Code,
-                newRef = c.NewRef,
-                previous = c.Previous is { } p ? new { read = p.Read, flagged = p.Flagged } : null,
-            }),
-
-            // Each explanation once, because many emails can have the same.
-            explanations = changes.Any(c => c.Reason is not null)
-                ? changes.Where(c => c.Reason is not null).DistinctBy(c => c.Reason!.Code).ToDictionary(c => c.Reason!.Code, c => c.Reason!.NextStep)
-                : null,
-        });
+        return Answer.Json(ChangeReport.Build(changes, target));
     }
 
     private static object Describe(DraftOutcome outcome, int personLength, int fileLength)

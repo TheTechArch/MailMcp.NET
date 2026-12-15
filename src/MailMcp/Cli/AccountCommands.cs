@@ -116,6 +116,11 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Organize or Capability.Trash => await AskSpecialFoldersAsync(account, capability, ct),
             _ => account,
         };
+        if (capability is Capability.Draft or Capability.Organize or Capability.Trash && changed is not null)
+        {
+            changed = await WithValidityAsync(changed, ct);
+        }
+
         if (changed is null)
         {
             return 1;
@@ -147,7 +152,15 @@ internal sealed class AccountCommands(IVault vault)
     /// <summary>Takes only what was asked about, because another command may have changed the rest meanwhile.</summary>
     internal static Account Merge(Account saved, Account answered, Capability capability)
     {
-        var allowed = saved with { Capabilities = saved.Capabilities | capability };
+        var allowed = saved with
+        {
+            Capabilities = saved.Capabilities | capability,
+
+            // What was found out now counts; what another command noted for other folders stays.
+            FolderValidity = answered.FolderValidity is { } found
+                ? new Dictionary<string, uint>((saved.FolderValidity ?? new Dictionary<string, uint>()).Where(p => !found.ContainsKey(p.Key)).Concat(found))
+                : saved.FolderValidity,
+        };
         return capability switch
         {
             Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
@@ -180,6 +193,34 @@ internal sealed class AccountCommands(IVault vault)
         Capabilities = account.Capabilities & ~capability,
         OutboxFolder = capability == Capability.Attach ? null : account.OutboxFolder,
     };
+
+    /// <summary>
+    /// Notes which folder each confirmed one is now. A folder made later under the same name is another folder, and
+    /// moves stop until the user confirms again. Null when it could not be found out.
+    /// </summary>
+    private static async Task<Account?> WithValidityAsync(Account account, CancellationToken ct)
+    {
+        await using var connections = new Connections();
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limited.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var validity = await connections.RunAsync(Gate.ForConnectionTest(account),
+                (client, token) => Folders.ValidityAsync(client, account.ConfirmedFolders(), token), limited.Token);
+            // A folder that cannot be opened is left out. Moves then ask for the folders to be confirmed again.
+            return account with { FolderValidity = validity };
+        }
+        catch (MailError e)
+        {
+            Console.WriteLine($"  Failed ({e.Code}): {e.NextStep} Nothing was saved.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Console.WriteLine("  Failed (timeout): the server did not answer. Nothing was saved.");
+        }
+
+        return null;
+    }
 
     private static Account AskDownloadFolder(Account account, IReadOnlyList<Account> all)
     {
@@ -350,22 +391,31 @@ internal sealed class AccountCommands(IVault vault)
         IReadOnlyList<FolderInfo> folders, string role, string what, string? earlier, bool required, IReadOnlyList<string> taken)
     {
         var usable = folders.Where(f => f.CanOpen && Printable(f.Path) == f.Path).ToList();
-        if (usable.FirstOrDefault(f => f.Role == role && !f.Guessed) is { } named)
+        if (NamedByServer(folders, role, taken) is { } named)
         {
             Console.WriteLine($"{what}: {named.Path} (as your mail host says)");
             return named.Path;
         }
 
-        usable.RemoveAll(f => UnsuitableFor(role, f, taken));
+        usable.RemoveAll(f => UnsuitableFor(role, f, taken, folders));
         var suggestion = usable.FirstOrDefault(f => f.Path == earlier)?.Path ?? usable.FirstOrDefault(f => f.Role == role)?.Path ?? (required ? null : "-");
         var answer = Ask(what + (required ? "" : ", or - if there is none"), suggestion,
             v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "That folder does not exist or has another purpose. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
         return answer == "-" ? null : answer;
     }
 
-    /// <summary>The inbox, a folder chosen for something else, or one that the server says is for something else.</summary>
-    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken) =>
-        folder.Role == "inbox" || taken.Contains(folder.Path) || (folder.Role is not null && folder.Role != role && !folder.Guessed);
+    /// <summary>The folder the server names for this purpose, unless it is also for something else.</summary>
+    internal static FolderInfo? NamedByServer(IReadOnlyList<FolderInfo> folders, string role, IReadOnlyList<string> taken) =>
+        folders.FirstOrDefault(f => f.CanOpen && Printable(f.Path) == f.Path && f.Role == role && !f.Guessed && !UnsuitableFor(role, f, taken, folders));
+
+    /// <summary>
+    /// The inbox, a folder chosen for something else, one that the server or its name says is (also) for something
+    /// else, or a folder inside such a folder. Folders inside the inbox are fine: some servers keep all folders there.
+    /// </summary>
+    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken, IReadOnlyList<FolderInfo> all) =>
+        folder.Role == "inbox" || taken.Contains(folder.Path) || folder.MayBe.Any(r => r != role)
+        || all.Any(a => a != folder && folder.Path.StartsWith(a.Path + a.Separator, StringComparison.OrdinalIgnoreCase)
+            && (taken.Contains(a.Path) || a.MayBe.Any(r => r is not ("inbox" or "archive"))));
 
     private static Capability ParseCapability(string what) => what switch
     {

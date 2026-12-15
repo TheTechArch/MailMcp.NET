@@ -25,6 +25,9 @@ internal static class Folders
         ["Junk"] = "junk", ["Junk Email"] = "junk", ["Junk E-mail"] = "junk", ["Spam"] = "junk", ["Søppelpost"] = "junk",
         ["Trash"] = "trash", ["Deleted Items"] = "trash", ["Deleted Messages"] = "trash", ["Papirkurv"] = "trash",
         ["Slettede elementer"] = "trash", ["All Mail"] = "all",
+
+        // Some servers send what is put in such a folder (Courier's XCOURIEROUTBOX).
+        ["Outbox"] = "outbox", ["Utboks"] = "outbox", ["Utboksen"] = "outbox",
     };
 
     public static bool IsRoleName(string name) => ByName.ContainsKey(name) || name.Equals("INBOX", StringComparison.OrdinalIgnoreCase);
@@ -57,6 +60,27 @@ internal static class Folders
                 return new FolderInfo(k.Folder.FullName, k.Role ?? guess, guess is not null, canOpen, k.Folder.DirectorySeparator, mayBe);
             }),
         ];
+    }
+
+    /// <summary>The UIDVALIDITY of each of these folders that can be opened. One that cannot is left out.</summary>
+    public static async Task<Dictionary<string, uint>> ValidityAsync(ImapClient client, IEnumerable<string> paths, CancellationToken ct)
+    {
+        var found = new Dictionary<string, uint>();
+        foreach (var path in paths.Distinct())
+        {
+            try
+            {
+                var folder = path.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? client.Inbox! : await client.GetFolderAsync(path, ct);
+                await folder.StatusAsync(StatusItems.UidValidity, ct);
+                found[path] = folder.UidValidity;
+            }
+            catch (Exception e) when (e is FolderNotFoundException or ImapCommandException)
+            {
+                // Gone, or a folder that only holds others.
+            }
+        }
+
+        return found;
     }
 
     private static string? RoleFromServer(IMailFolder folder) =>

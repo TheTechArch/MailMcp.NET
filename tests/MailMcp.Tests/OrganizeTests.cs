@@ -51,7 +51,16 @@ public sealed class OrganizeTests : IAsyncDisposable
 
     private Account Account(Capability capabilities = All) => Session.AccountFor(_mail) with { Capabilities = capabilities, DraftsFolder = "Drafts", TrashFolder = "Trash" };
 
-    private Task<Session> StartAsync(Account? account = null) => Session.StartAsync([account ?? Account()], journalFolder: Path.Combine(_root, "journal"));
+    /// <summary>As after the user confirmed the folders in a terminal, unless the account says otherwise.</summary>
+    private Task<Session> StartAsync(Account? account = null)
+    {
+        account ??= Account();
+        account = account.FolderValidity is not null ? account : account with
+        {
+            FolderValidity = account.ConfirmedFolders().Where(_mail.Folders.ContainsKey).ToDictionary(p => p, p => _mail.Folders[p].UidValidity),
+        };
+        return Session.StartAsync([account], journalFolder: Path.Combine(_root, "journal"));
+    }
 
     private string Ref(Session session, uint uid, string folder = "INBOX") =>
         $"work.{session.Vault.Accounts[0].Tag}:{folder}:{(_mail.Folders.TryGetValue(folder, out var known) ? known.UidValidity : 1000)}:{uid}";
@@ -227,7 +236,7 @@ public sealed class OrganizeTests : IAsyncDisposable
     }
 
     [Theory]
-    [InlineData(true, "UID MOVE", "failed", 0)]
+    [InlineData(true, "UID MOVE", "unknown_outcome", 0)]
     [InlineData(false, "UID COPY", "failed", 0)]
     [InlineData(false, "UID STORE", "copied_not_removed", 1)]
     [InlineData(false, "UID EXPUNGE", "copied_not_removed", 1)]
@@ -253,11 +262,11 @@ public sealed class OrganizeTests : IAsyncDisposable
         Assert.Equal(["copied_not_removed"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1))));
         Assert.Contains(1u, Uids("INBOX"));
 
-        // With the safe command there is only no new reference.
+        // With the safe command it is not known where the email went: it may also have been removed by someone else.
         _mail.Move = true;
         await using var second = await StartAsync();
         var answer = await second.CallAsync("mail_move", Move(second, "Press", 2));
-        Assert.Equal(["done"], Outcomes(answer));
+        Assert.Equal(["unknown"], Outcomes(answer));
         Assert.Null(NewRef(answer));
     }
 
@@ -300,11 +309,13 @@ public sealed class OrganizeTests : IAsyncDisposable
     [InlineData("Sent")]
     [InlineData("[Mail]/All Mail")]
     [InlineData("Old mail/Papirkurv")]
+    [InlineData("Outbox")]
     [InlineData("Nowhere", "folder_not_found")]
     public async Task Protected_and_missing_folders_are_refused_as_targets(string to, string code = "invalid_argument")
     {
         _mail.Folders["[Mail]/All Mail"] = new FakeFolder();
         _mail.Folders["Old mail/Papirkurv"] = new FakeFolder();
+        _mail.Folders["Outbox"] = new FakeFolder();
         await using var session = await StartAsync();
         Assert.Equal(code, await session.ErrorAsync("mail_move", Move(session, to, 1)));
         Assert.Equal(4, Uids("INBOX").Length);
@@ -422,7 +433,7 @@ public sealed class OrganizeTests : IAsyncDisposable
         var names = (await session.Client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken)).Select(t => t.Name).ToHashSet();
         string[] all = ["mail_set_flags", "mail_move", "mail_create_folder", "mail_trash"];
         Assert.Equal(tools.Split(' ', StringSplitOptions.RemoveEmptyEntries), all.Where(names.Contains));
-        Assert.Contains(capability == Capability.Read ? "cannot change, delete or send" : "cannot send email or delete it for good", session.Client.ServerInstructions);
+        Assert.Contains(capability == Capability.Read ? "cannot change existing email, delete it or send it" : "cannot send email or delete it for good", session.Client.ServerInstructions);
     }
 
     [Theory]
@@ -603,7 +614,11 @@ public sealed class OrganizeTests : IAsyncDisposable
             }
         };
 
-        Assert.Equal(["copied_not_removed", "done"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2))));
+        // Its copy got the mark too, so it is not a copy to rely on.
+        var answer = await session.CallAsync("mail_move", Move(session, "Press", 1, 2));
+        Assert.Equal(["unknown", "done"], Outcomes(answer));
+        Assert.Equal("copy_not_confirmed", answer.GetProperty("items")[0].GetProperty("code").GetString());
+        Assert.Null(NewRef(answer));
         Assert.Equal([1u, 3u, 4u], Uids("INBOX"));
     }
 
@@ -613,7 +628,8 @@ public sealed class OrganizeTests : IAsyncDisposable
         (_mail.Move, _mail.MoveStopsHalfway) = (true, true);
         await using var session = await StartAsync();
 
-        Assert.Equal(["unknown", "failed"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2))));
+        // A refused move may leave a copy behind, so the one that stayed is not reported as plainly failed either.
+        Assert.Equal(["unknown", "unknown"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1, 2))));
         Assert.Equal([2u, 3u, 4u], Uids("INBOX"));
         Assert.Single(Uids("Press"));
     }
@@ -736,10 +752,13 @@ public sealed class OrganizeTests : IAsyncDisposable
         Assert.Single(_mail.Folders["INBOX.Søppel & rot"].Messages);
     }
 
-    [Fact]
-    public async Task Too_long_an_answer_is_refused_before_anything_is_moved()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Too_long_an_answer_is_refused_before_anything_is_moved(bool serverCanMove)
     {
-        _mail.Move = true;
+        // Without the safe command every email is copied but not removed: the longest answer there is.
+        (_mail.Move, _mail.ForgetUidPlusOnCopy) = (serverCanMove, !serverCanMove);
         var name = new string('\u4e00', 90);
         _mail.Folders[name] = new FakeFolder();
         for (var uid = 5u; uid <= 50; uid++)
@@ -761,15 +780,164 @@ public sealed class OrganizeTests : IAsyncDisposable
 
         var text = ((ModelContextProtocol.Protocol.TextContentBlock)last.Content[0]).Text;
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(text) <= Answer.MaxBytes);
+        Assert.Contains(serverCanMove ? "\"done\"" : "copied_not_removed", text);
         Assert.InRange(most, 20, 49);
     }
 
     [Theory]
     [InlineData("INBOX", "inbox", false, true)]
     [InlineData("Sent", "sent", false, true)]
-    [InlineData("Sent", "sent", true, false)]
+    [InlineData("Sent", "sent", true, true)]
     [InlineData("Taken", null, false, true)]
     [InlineData("Free", null, false, false)]
     public void Trash_cannot_be_a_folder_with_another_purpose(string path, string? role, bool guessed, bool unsuitable) =>
-        Assert.Equal(unsuitable, AccountCommands.UnsuitableFor("trash", new MailMcp.Mail.FolderInfo(path, role, guessed, true, '/', []), ["Taken"]));
+        Assert.Equal(unsuitable, AccountCommands.UnsuitableFor("trash", new MailMcp.Mail.FolderInfo(path, role, guessed, true, '/', role is null ? [] : [role]), ["Taken"], []));
+
+    [Fact]
+    public void Trash_cannot_be_inside_a_special_folder_but_may_be_inside_the_inbox()
+    {
+        List<MailMcp.Mail.FolderInfo> all =
+        [
+            new("INBOX", "inbox", false, true, '.', ["inbox"]), new("INBOX.Bin", null, false, true, '.', []),
+            new("Sent", "sent", false, true, '.', ["sent"]), new("Sent.Bin", null, false, true, '.', []),
+            new("Mine", null, false, true, '.', []), new("Mine.Bin", null, false, true, '.', []),
+        ];
+        Assert.Equal([false, true, false, false], new[] { "INBOX.Bin", "Sent.Bin", "Mine", "Mine.Bin" }
+            .Select(p => AccountCommands.UnsuitableFor("trash", all.First(f => f.Path == p), ["Mine.Other"], all)));
+        Assert.True(AccountCommands.UnsuitableFor("trash", all.First(f => f.Path == "Mine.Bin"), ["Mine"], all));
+    }
+
+    [Fact]
+    public void Confirming_some_folders_keeps_what_is_known_of_the_others()
+    {
+        var saved = Account() with { FolderValidity = new Dictionary<string, uint> { ["Drafts"] = 1, ["Trash"] = 2 } };
+        var merged = AccountCommands.Merge(saved, saved with { FolderValidity = new Dictionary<string, uint> { ["Trash"] = 3 } }, Capability.Trash);
+        Assert.Equal([("Drafts", 1u), ("Trash", 3u)], merged.FolderValidity!.OrderBy(p => p.Key).Select(p => (p.Key, p.Value)));
+    }
+
+    [Fact]
+    public async Task Special_folder_renamed_and_made_again_under_its_old_name_stops_moves()
+    {
+        // A host without special folder marks. The user's Trash is renamed, and a new folder takes the old name.
+        _mail.Folders["Trash"] = new FakeFolder { UidValidity = 7000 };
+        _mail.Folders["Bin"] = new FakeFolder();
+        await using var session = await StartAsync(Account() with { FolderValidity = new Dictionary<string, uint> { ["Drafts"] = _mail.Folders["Drafts"].UidValidity, ["Trash"] = 1 } });
+
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_move", Move(session, "Bin", 1)));
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_trash", Refs(session, 1)));
+        Assert.Equal(4, Uids("INBOX").Length);
+    }
+
+    [Fact]
+    public async Task Folders_confirmed_by_an_earlier_version_must_be_confirmed_again()
+    {
+        await using var session = await StartAsync(Account() with { FolderValidity = new Dictionary<string, uint>() });
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_move", Move(session, "Press", 1)));
+        Assert.Equal(4, Uids("INBOX").Length);
+    }
+
+    [Fact]
+    public async Task Missing_confirmed_folder_cannot_get_an_ordinary_successor()
+    {
+        await using var session = await StartAsync(Account() with { TrashFolder = "Bin" });
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_create_folder", new { account = "work", name = "bin" }));
+        Assert.DoesNotContain("bin", _mail.Folders.Keys);
+    }
+
+    [Fact]
+    public async Task Trash_that_lies_in_another_special_folder_is_not_used()
+    {
+        _mail.Folders["Trash"] = new FakeFolder();
+        _mail.Folders["Sent/Old"] = new FakeFolder();
+        await using var session = await StartAsync(Account() with { TrashFolder = "Sent/Old" });
+        Assert.Equal("folders_changed", await session.ErrorAsync("mail_trash", Refs(session, 1)));
+        Assert.Empty(Uids("Sent/Old"));
+    }
+
+    [Fact]
+    public async Task Marks_that_cannot_be_checked_afterwards_are_not_reported_as_done()
+    {
+        await using var session = await StartAsync();
+        _mail.OnCommand = v => _mail.RefuseOn = v == "UID STORE" ? "UID FETCH" : _mail.RefuseOn;
+
+        var answer = await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1) }, read = true });
+
+        Assert.Equal(["unknown"], Outcomes(answer));
+        Assert.False(answer.GetProperty("items")[0].GetProperty("previous").GetProperty("read").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Server_naming_a_message_that_was_not_asked_for_removes_nothing()
+    {
+        _mail.NameWrongSource = true;
+        Add("INBOX", 101);
+        await using var session = await StartAsync();
+
+        var answer = await session.CallAsync("mail_move", Move(session, "Press", 1));
+
+        // The copy was made, but the server's word on it is not used to remove anything.
+        Assert.Equal(["copied_not_removed"], Outcomes(answer));
+        Assert.Null(NewRef(answer));
+        Assert.Equal(5, Uids("INBOX").Length);
+        Assert.DoesNotContain(_mail.Commands, c => c.StartsWith("UID EXPUNGE") || c.StartsWith("UID STORE"));
+    }
+
+    [Fact]
+    public async Task Server_that_stops_offering_UIDPLUS_during_a_move_gets_nothing_removed()
+    {
+        _mail.ForgetUidPlusOnCopy = true;
+        await using var session = await StartAsync();
+
+        Assert.Equal(["copied_not_removed"], Outcomes(await session.CallAsync("mail_move", Move(session, "Press", 1))));
+        Assert.Equal((4, 1), (Uids("INBOX").Length, Uids("Press").Length));
+        Assert.DoesNotContain(_mail.Commands, c => c.StartsWith("UID EXPUNGE") || c.StartsWith("EXPUNGE") || c.StartsWith("UID STORE"));
+    }
+
+    [Fact]
+    public async Task One_email_written_as_INBOX_and_inbox_is_changed_once()
+    {
+        await using var session = await StartAsync();
+        var answer = await session.CallAsync("mail_set_flags", new { refs = new[] { Ref(session, 1), Ref(session, 1).Replace(":INBOX:", ":inbox:") }, read = true });
+        Assert.Equal(1, answer.GetProperty("items").GetArrayLength());
+    }
+
+    [Fact]
+    public void Trash_named_by_the_server_is_not_taken_when_it_is_also_something_else()
+    {
+        List<MailMcp.Mail.FolderInfo> all =
+        [
+            new("Drafts", "drafts", false, true, '/', ["drafts"]),
+            new("Drafts/Bin", "trash", false, true, '/', ["trash"]),
+            new("Both", "trash", false, true, '/', ["trash", "sent"]),
+        ];
+        Assert.Null(AccountCommands.NamedByServer(all, "trash", ["Drafts"]));
+        Assert.Equal("Drafts", AccountCommands.NamedByServer(all, "drafts", [])?.Path);
+    }
+
+    [Fact]
+    public async Task Longest_answer_fits_also_with_large_numbers()
+    {
+        // Large folder numbers and message numbers make the new references long.
+        _mail.ForgetUidPlusOnCopy = true;
+        var name = new string('\u4e00', 140);
+        _mail.Folders[name] = new FakeFolder { UidValidity = 4_000_000_001 };
+        _mail.Folders["INBOX"].UidValidity = 4_000_000_000;
+        _mail.Folders["INBOX"].Messages.Clear();
+        for (var uid = 4_000_000_000u; uid < 4_000_000_050; uid++)
+        {
+            Add("INBOX", uid);
+        }
+
+        await using var session = await StartAsync();
+        var most = 50;
+        ModelContextProtocol.Protocol.CallToolResult last;
+        while ((last = await session.RawAsync("mail_move", Move(session, name, [.. Enumerable.Range(0, most).Select(i => 4_000_000_000u + (uint)i)]))) is { IsError: true })
+        {
+            most--;
+        }
+
+        var text = ((ModelContextProtocol.Protocol.TextContentBlock)last.Content[0]).Text;
+        Assert.Contains("copied_not_removed", text);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(text) <= Answer.MaxBytes);
+    }
 }

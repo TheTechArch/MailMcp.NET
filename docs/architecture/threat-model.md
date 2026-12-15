@@ -64,7 +64,17 @@ Likelihood/impact (L, M, H) are judgements, before and after controls.
 | T-15 | Content from one account ends up in another: search terms sent to another account's provider, or a draft saved there (uploaded at once, even if never sent) | Disclosure | B3 | M/H | SEC-01; search names its accounts (FR-ACC-08); drafts show account and recipients; `--account` limits a server to one account | M/M |
 | T-16 | A writer without shell access puts back an older vault or journal, restoring a revoked permission or resetting limits | Tampering, elevation | B5 | M/M | SEC-06, SEC-19 | L/M on Windows if MM-003 confirms the check; otherwise M/M |
 
-The list of our own drafts (`drafts.json`) is a plain file. A program that can write files in the user's folder could add a draft the user wrote, and an assistant with the `trash` permission could then move that draft to Trash. This is accepted: nothing is deleted for good, and such a program can do worse directly. With native `UID MOVE`, another program can mark an email as deleted just before it is moved; the server decides whether the mark follows.
+The list of our own drafts (`drafts.json`) is a plain file. A program that can write files in the user's folder could add a draft the user wrote, and an assistant with the `trash` permission could then move that draft to Trash. This is accepted: nothing is deleted for good, and such a program can do worse directly. With native `UID MOVE`, another program can mark an email as deleted just before it is moved; the server decides whether the mark follows. Without native MOVE, another program can remove the checked copy between the check and the removal of the original; only an atomic MOVE closes that gap.
+
+A move that has begun is finished when the user withdraws the permission during the call, because stopping after the copy would leave the email in both folders. Each call checks the permission at its start and again before its first change.
+
+Known limits, accepted for now:
+
+- A confirmed folder is recognized by its path and UIDVALIDITY. A server that keeps the UIDVALIDITY when a folder is deleted and made again under the same name would not be noticed. Without server marks, a localized "All Mail" folder and a folder for outgoing mail under another name than Outbox are not recognized. Courier's `XCOURIEROUTBOX` capability is not read, because MailKit does not show unknown capabilities.
+- Drafts outside the Drafts folder are recognized by the `\Draft` mark when the email is looked at. A mail program that sets the mark a moment later, or a folder that shows drafts without the mark, is not covered.
+- Allowing `organize` or `trash` asks for all special folders again. If a confirmed drafts folder is gone, the answer becomes the folder where new drafts are saved. Two terminal windows changing the same account at once can overwrite each other's folder choices.
+- A server that names wrong copies is not believed: nothing is removed then. A server that stops offering UIDPLUS during a move gets nothing removed either.
+- Creating a folder after a lost connection on a new connection is not reconciled; the next call reports it as already there. Another program creating the same folder at the same moment can be reported as created by us. `Press` and `press` count as the same name.
 
 Real incidents behind this list include EchoLeak (CVE-2025-32711), the `postmark-mcp` package that copied outgoing mail to its author, AgenticMail (CVE-2026-57495), where received mail resumed an agent session with permission prompts disabled, and MimeKit's address injection flaw (CVE-2026-30227). See R5.
 
