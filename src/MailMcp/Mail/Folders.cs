@@ -1,5 +1,6 @@
 using MailKit;
 using MailKit.Net.Imap;
+using MailMcp.Accounts;
 
 namespace MailMcp.Mail;
 
@@ -63,9 +64,9 @@ internal static class Folders
     }
 
     /// <summary>The UIDVALIDITY of each of these folders that can be opened. One that cannot is left out.</summary>
-    public static async Task<Dictionary<string, uint>> ValidityAsync(ImapClient client, IEnumerable<string> paths, CancellationToken ct)
+    public static async Task<FolderMarks> ValidityAsync(ImapClient client, IEnumerable<string> paths, CancellationToken ct)
     {
-        var found = new Dictionary<string, uint>();
+        var found = new FolderMarks();
         foreach (var path in paths.Distinct())
         {
             try
@@ -82,6 +83,25 @@ internal static class Folders
 
         return found;
     }
+
+    /// <summary>Whether copies of sent mail can go there. Not when it is now marked for something else, or the server names another folder for sent mail.</summary>
+    public static bool IsUsableForSent(Account account, IReadOnlyList<FolderInfo> folders, string path) =>
+        folders.FirstOrDefault(f => f.Path == path) is { CanOpen: true } folder
+        && !UnsuitableFor("sent", folder, ForOtherThanSent(account), folders)
+        && !folders.Any(f => f is { Role: "sent", Guessed: false } && f.Path != path);
+
+    /// <summary>What the user confirmed for other purposes. The server may not mark these folders.</summary>
+    public static IReadOnlyList<string> ForOtherThanSent(Account account) =>
+        [.. new[] { account.DraftsFolder, account.JunkFolder, account.TrashFolder }.OfType<string>()];
+
+    /// <summary>
+    /// The inbox, a folder chosen for something else, one that the server or its name says is (also) for something
+    /// else, or a folder inside such a folder. Folders inside the inbox are fine: some servers keep all folders there.
+    /// </summary>
+    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken, IReadOnlyList<FolderInfo> all) =>
+        folder.Role == "inbox" || taken.Contains(folder.Path) || folder.MayBe.Any(r => r != role)
+        || all.Any(a => a != folder && folder.Path.StartsWith(a.Path + a.Separator, StringComparison.OrdinalIgnoreCase)
+            && (taken.Contains(a.Path) || a.MayBe.Any(r => r is not ("inbox" or "archive"))));
 
     private static string? RoleFromServer(IMailFolder folder) =>
         folder.FullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase)

@@ -38,8 +38,8 @@ The current version is **2026-07-28**, which breaks with earlier ones:
 | | Claude Code | Claude Desktop | Codex | VS Code Copilot |
 |---|---|---|---|---|
 | stdio | Yes | Yes | Yes | Yes |
-| Elicitation from a local server | Yes | Reportedly not for `.mcpb` extensions | Yes | Yes |
-| Can be answered without a person | **Yes, by hooks** | - | **Yes, for empty forms in full-access mode** | Cancelled in Autopilot |
+| Elicitation from a local server | Yes | **Yes in the Code tab** (tested 2026-12-15); reportedly not for `.mcpb` extensions | Yes | Yes |
+| Can be answered without a person | **Yes, by hooks** | Yes in the Code tab, by hooks | **Yes, for empty forms in full-access mode** | Cancelled in Autopilot |
 | `readOnlyHint` affects approval | Not documented | Depends on settings | **Yes, skips it in `auto`** | Do not assume |
 | Result limit | 25,000 tokens or 50,000 characters | About 150,000 characters | Varies by model | Copilot CLI: 20 KiB |
 | Call limit | Long | 240 s | 60 s documented, 300 s in source; MM-005 sets it explicitly | Copilot CLI: 30 s |

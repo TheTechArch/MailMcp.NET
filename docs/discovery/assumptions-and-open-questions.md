@@ -38,7 +38,7 @@ Decisions for the owner are in the [decision register](../planning/decision-regi
 | Q-04 | Does a command rejected by MailKit as "busy" run later? Source reading suggests it might | Could cause an unintended change | Spike | MM-004 |
 | Q-05 | Does one over-long envelope value break a whole batch fetch? | Search reliability | Spike | MM-004 |
 | Q-06 | Real startup time, memory and package size | Validates the NFR targets | Spike | MM-005 |
-| Q-07 | Which clients show elicitation for local servers, and how do they treat structured output? | Sending design, result format | Tests | MM-005, MM-072 |
+| Q-07 | Which clients show elicitation for local servers, and how do they treat structured output? Partly answered 2026-12-15: the Code tab of Claude Desktop (Claude Code 2.1.345) shows it; `claude -p` answers `cancel`. Others untested | Sending design, result format | Tests | MM-005, MM-072 |
 | Q-08 | Do Exchange Online, iCloud, Yahoo, Fastmail and Proton save sent copies? Sources for Exchange conflict | Duplicate or missing Sent copies | Manual provider tests | MM-070 |
 | Q-09 | How does each provider match search text: substring or whole word? | Search guidance for the assistant | Manual provider tests | MM-046 |
 | Q-10 | Is a Norwegian sole proprietorship eligible for Azure Artifact Signing? | Windows signing route | Owner | Phase 7 |

@@ -128,11 +128,12 @@ sequenceDiagram
 | Data | Where | Content |
 |---|---|---|
 | Account vault, token cache | OS credential store | See [authentication](authentication-and-credentials.md) |
-| Journal | Per-user data folder found through the OS account, file lock | Drafts (written before saving: `requestId`, `draftId`, Message-ID, folder; then reference and content hash), send states, send and approval counts |
+| Journal | Per-user data folder found through the OS account, file lock | Drafts (written before saving: `requestId`, `draftId`, Message-ID, folder; then reference and content hash) |
+| List of sent emails | Same folder, encrypted for the user, file lock | Account tag, `draftId`, state and time of each question and each attempt to send (SEC-19). No addresses or text |
 | Audit log | Same folder, size-limited | Metadata only (SEC-14) |
 | Attachments | Download folder | Files the user asked for |
 
-The journal is an ordinary file. Whoever can write files can replace it with an older one and so reset draft records. Before sending is added (MM-071), it needs the same protection against older copies as the vault.
+The journal is an ordinary file. Whoever can write files can replace it with an older one and so reset draft records. What was sent is therefore kept in a list of its own, with the same protection against older copies as the vault. If that list is missing, older or damaged, nothing is sent until the user runs `mailmcp sends reset`, and drafts made before that can no longer be sent.
 
 Plain JSON-lines files are sufficient. No database is needed, which also avoids an open Native AOT issue in `Microsoft.Data.Sqlite`.
 

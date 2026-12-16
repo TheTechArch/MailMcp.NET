@@ -38,10 +38,37 @@ public sealed record DraftRequest
 }
 
 /// <summary>Builds the message of a draft. Nothing here talks to a mail server.</summary>
-internal static class DraftText
+internal static partial class DraftText
 {
     private const int MaxRecipients = 50;
     private const int MaxReferences = 20;
+
+    private const string ForAssistant = " To include them, set includeOriginalAttachments and use a new requestId.";
+    private const string IncludesHistory = "The forwarded text seems to include earlier messages of the conversation, which the new recipients will see. Tell the user.";
+    private const string LongOriginal = "The original is very long, so its text is not complete in the draft.";
+    private const string ManyParts = "The original has so many parts that some of its attachments may be missing in the draft. The user can forward it from their mail program instead.";
+    private const string Forged = "The original claims to come from the user's own address but is not in the Sent folder. It may be forged. Tell the user.";
+    private const string NewRecipients = "The draft has recipients who were not in the original conversation.";
+    private const string OtherReplyAddress = "The sender asked for replies at another address than the one they wrote from. Tell the user.";
+    private const string BadAddresses = "The original has addresses that cannot be used. They were left out.";
+
+    private static readonly HashSet<string> KnownWarnings =
+    [
+        IncludesHistory, LongOriginal, ManyParts, Forged, NewRecipients, OtherReplyAddress, BadAddresses,
+        LeftOut("#"), ProgramsLeftOut("#"), ImagesLeftOut("#"),
+    ];
+
+    private static string LeftOut(string count) => $"The original has {count} attachments that are not in the draft.{ForAssistant}";
+    internal static string ProgramsLeftOut(string count) => $"{count} attachments of the original are programs or scripts and were left out. Tell the user.";
+    internal static string ImagesLeftOut(string count) => $"{count} images embedded in the text of the original were left out.";
+
+    /// <summary>The warnings to show when asking about sending. They come back from a plain file, so anything else in it is ignored.</summary>
+    internal static IEnumerable<string> ForUser(IEnumerable<string> warnings) =>
+        warnings.Where(w => KnownWarnings.Contains(Number().Replace(w, "#", 1)))
+            .Select(w => w.Replace(ForAssistant, "", StringComparison.Ordinal).Replace(" Tell the user.", "", StringComparison.Ordinal));
+
+    [System.Text.RegularExpressions.GeneratedRegex("[0-9]{1,5}")]
+    private static partial System.Text.RegularExpressions.Regex Number();
 
     public static (MimeMessage Message, IReadOnlyList<string> Warnings) Build(
         Account account, DraftRequest request, MessageText? original, IReadOnlyList<DraftFile> files)
@@ -60,23 +87,23 @@ internal static class DraftText
                 body = $"{body.TrimEnd()}\n\n{ForwardedText(original)}".TrimStart('\n');
                 if (TextExtractor.HasQuoted(original.Text.Text))
                 {
-                    warnings.Add("The forwarded text seems to include earlier messages of the conversation, which the new recipients will see. Tell the user.");
+                    warnings.Add(IncludesHistory);
                 }
 
                 if (original.Text.Cut)
                 {
-                    warnings.Add("The original is very long, so its text is not complete in the draft.");
+                    warnings.Add(LongOriginal);
                 }
             }
 
             if (original.TooManyParts)
             {
-                warnings.Add("The original has so many parts that some of its attachments may be missing in the draft. The user can forward it from their mail program instead.");
+                warnings.Add(ManyParts);
             }
 
             if (!request.IncludeOriginalAttachments && original.Attachments.Count(a => !a.Inline) is > 0 and var left)
             {
-                warnings.Add($"The original has {left} attachments that are not in the draft. To include them, set includeOriginalAttachments and use a new requestId.");
+                warnings.Add(LeftOut(left.ToString(CultureInfo.InvariantCulture)));
             }
         }
         else if (original is not null)
@@ -91,24 +118,24 @@ internal static class DraftText
             var answerTo = claimsOwn && original.InSent ? people.To : sender;
             if (claimsOwn && !original.InSent)
             {
-                warnings.Add("The original claims to come from the user's own address but is not in the Sent folder. It may be forged. Tell the user.");
+                warnings.Add(Forged);
             }
 
             var answerCc = request.Kind == DraftKind.ReplyAll ? [.. people.To, .. people.Cc] : new List<MailboxAddress>();
             var known = people.From.Concat(people.ReplyTo).Concat(people.To).Concat(people.Cc).Select(a => a.Address).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (to.Concat(cc).Any(a => !known.Contains(a.Address)))
             {
-                warnings.Add("The draft has recipients who were not in the original conversation.");
+                warnings.Add(NewRecipients);
             }
 
             if (original.ReplyTo is not null && !(claimsOwn && original.InSent))
             {
-                warnings.Add("The sender asked for replies at another address than the one they wrote from. Tell the user.");
+                warnings.Add(OtherReplyAddress);
             }
 
             if (answerTo.Concat(answerCc).Any(a => !IsUsable(a)))
             {
-                warnings.Add("The original has addresses that cannot be used. They were left out.");
+                warnings.Add(BadAddresses);
             }
 
             to = [.. answerTo.Where(a => !IsOwn(a) && IsUsable(a)).Select(Clean), .. to];
@@ -155,7 +182,7 @@ internal static class DraftText
         return (message, warnings);
     }
 
-    private static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
+    internal static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
     {
         if (files.Count == 0)
         {
@@ -192,13 +219,23 @@ internal static class DraftText
         TextExtractor.RemoveInvisible(text, out var invisible);
         return text.Length <= 320 && invisible == 0 && !text.Any(char.IsControl)
             && MailboxAddress.TryParse(options, text, out var address)
-            && IsUsable(address)
+            && IsUsable(address) && IsVisible(address.Name)
                 ? address
                 : throw new MailError("invalid_address", "Give each recipient as one address, such as kari@example.com or \"Kari Li\" <kari@example.com>.");
     }
 
-    private static bool IsUsable(MailboxAddress address) =>
-        address.Route.Count == 0 && address.Address is { Length: <= 254 } text
+    /// <summary>After decoding, because an encoded name can hide characters from the check above.</summary>
+    private static bool IsVisible(string? name)
+    {
+        TextExtractor.ShowInvisible(name ?? "", out var invisible);
+        return invisible == 0 && !(name ?? "").Any(char.IsControl);
+    }
+
+    internal static bool IsUsable(MailboxAddress address) =>
+        address.Route.Count == 0 && IsUsable(address.Address);
+
+    internal static bool IsUsable(string? address) =>
+        address is { Length: <= 254 } text
         && text.All(c => char.IsAscii(c) && !char.IsControl(c) && c != ' ') && text.Split('@') is [{ Length: > 0 }, var domain]
         && Uri.CheckHostName(domain) == UriHostNameType.Dns;
 

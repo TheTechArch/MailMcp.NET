@@ -8,10 +8,11 @@ namespace MailMcp.Policy;
 /// <param name="RefFromSaving">
 /// The server named the message when it saved it. A reference found later by its Message-ID may be a version the user has edited.
 /// </param>
+/// <param name="ContentHash">What the recipients get. Sending compares it, to notice a changed draft. Missing in older entries.</param>
 /// <param name="Warnings">Our own sentences, so that a repeated call can give them again. Missing in older entries.</param>
 public sealed record JournalEntry(
     string AccountTag, string RequestId, string RequestHash, string DraftId, string MessageId, string Folder,
-    DateTimeOffset Created, bool Saved, string? Ref, IReadOnlyList<string>? Warnings = null, int FileCount = 0, bool RefFromSaving = false);
+    DateTimeOffset Created, bool Saved, string? Ref, IReadOnlyList<string>? Warnings = null, int FileCount = 0, bool RefFromSaving = false, string? ContentHash = null);
 
 /// <summary>
 /// Remembers drafts across calls, processes and restarts, so repeating a request never gives a second one
@@ -25,6 +26,10 @@ public sealed class Journal(string folder)
 
     public JournalEntry? Find(string accountTag, string requestId) =>
         Read().FirstOrDefault(e => e.AccountTag == accountTag && e.RequestId == requestId);
+
+    public IReadOnlyList<JournalEntry> All() => Read();
+
+    public JournalEntry? FindDraft(string draftId) => Read().FirstOrDefault(e => e.DraftId == draftId);
 
     /// <summary>True only for the very message we saved. Editing a draft gives it a new reference.</summary>
     public bool IsOwnDraft(Mail.MessageRef reference) =>

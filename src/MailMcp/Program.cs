@@ -7,17 +7,25 @@ using MailMcp.Tools;
 using ModelContextProtocol.Server;
 
 const string Help = """
-    mailmcp: lets an AI assistant search and read your email. It cannot send.
+    mailmcp: lets an AI assistant search and read your email. It sends
+    only if you allow it, and then only to the recipients you choose.
 
       mailmcp account add            add a mailbox (asks for server and password)
       mailmcp account list           show saved accounts, without passwords
       mailmcp account test [name]    check connection and sign-in
       mailmcp account allow <name> <permission>
                                      allow more: read, download (save attachments), draft,
-                                     attach (files to drafts), organize (flag and move), trash
+                                     attach (files to drafts), organize (flag and move), trash,
+                                     send (drafts, after you approve each one)
       mailmcp account deny <name> <permission>
                                      take a permission away
       mailmcp account remove <name>  remove an account and its saved password
+      mailmcp recipients list <name>
+      mailmcp recipients add <name> <address or @domain>
+      mailmcp recipients remove <name> <address or @domain>
+                                     who may be written to when sending
+      mailmcp sends list             show what was sent, without addresses or text
+      mailmcp sends reset            start a new list if the old one is lost
       mailmcp setup claude-code      show the command that connects Claude Code
       mailmcp serve [--account <name>]
                                      run as MCP server; your AI client starts this
@@ -57,6 +65,16 @@ try
             return accounts.Deny(name, what);
         case ["account", "remove", var name]:
             return accounts.Remove(name);
+        case ["recipients", "list", var name]:
+            return accounts.ListRecipients(name);
+        case ["recipients", "add", var name, var entry]:
+            return accounts.AddRecipient(name, entry);
+        case ["recipients", "remove", var name, var entry]:
+            return accounts.RemoveRecipient(name, entry);
+        case ["sends", "list"]:
+            return accounts.ListSends(SendLog.ForCurrentUser());
+        case ["sends", "reset"]:
+            return AccountCommands.ResetSends(SendLog.ForCurrentUser(), Journal.ForCurrentUser());
         case ["vault", "trust-current"]:
             vault.TrustCurrent();
             Console.WriteLine("The saved accounts are used again. Check them with: mailmcp account list");
@@ -90,10 +108,11 @@ catch (Exception e)
     return 1;
 }
 
+[System.Runtime.Versioning.SupportedOSPlatform("windows")]
 static async Task<int> ServeAsync(IVault vault, string? onlyAccount, CancellationToken ct)
 {
     var gate = new Gate(vault, onlyAccount);
     await using var connections = new Connections(gate);
-    await Server.RunAsync(new StdioServerTransport("mailmcp"), gate, connections, Journal.ForCurrentUser(), Console.Error, ct);
+    await Server.RunAsync(new StdioServerTransport("mailmcp"), gate, connections, Journal.ForCurrentUser(), SendLog.ForCurrentUser(), Console.Error, ct);
     return 0;
 }

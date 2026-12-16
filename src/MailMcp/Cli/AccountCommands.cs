@@ -77,6 +77,11 @@ internal sealed class AccountCommands(IVault vault)
             {
                 Console.WriteLine($"    files can be attached from {a.OutboxFolder}");
             }
+
+            if (a.Capabilities.HasFlag(Capability.Send))
+            {
+                Console.WriteLine($"    sends through {a.Outgoing?.Host}:{a.Outgoing?.Port}, to {a.AllowedRecipients?.Count ?? 0} allowed recipients or domains");
+            }
         }
 
         return 0;
@@ -114,11 +119,18 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Draft => await AskDraftsAsync(account, ct),
             Capability.Attach => AskOutboxFolder(account, all),
             Capability.Organize or Capability.Trash => await AskSpecialFoldersAsync(account, capability, ct),
+            Capability.Send => await AskSendingAsync(account, ct),
             _ => account,
         };
         if (capability is Capability.Draft or Capability.Organize or Capability.Trash && changed is not null)
         {
             changed = await WithValidityAsync(changed, ct);
+        }
+
+        if (capability == Capability.Send && changed is not null)
+        {
+            // Only what was asked about now. The other folders keep what the user confirmed earlier.
+            changed = await WithValidityAsync(changed, ct, changed is { SentFolder: { } sent, Outgoing.SaveCopy: true } ? [sent] : []);
         }
 
         if (changed is null)
@@ -129,6 +141,18 @@ internal sealed class AccountCommands(IVault vault)
         vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
             ? CheckedTogether([.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)], account.Tag, capability)
             : throw NoSuchAccount());
+        if (capability == Capability.Send && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                SendLog.ForCurrentUser().SignInWorks(account.Tag);
+            }
+            catch (MailError e)
+            {
+                Console.WriteLine(e.NextStep);
+            }
+        }
+
         Console.WriteLine();
         Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
         Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
@@ -144,7 +168,7 @@ internal sealed class AccountCommands(IVault vault)
             throw new MailError("invalid_argument", "The folder was taken by another account meanwhile. Nothing was saved. Try again with another folder.");
         }
 
-        return capability == Capability.Attach && !accounts.First(a => a.Tag == tag).Capabilities.HasFlag(Capability.Draft)
+        return capability is Capability.Attach or Capability.Send && !accounts.First(a => a.Tag == tag).Capabilities.HasFlag(Capability.Draft)
             ? throw new MailError("invalid_argument", "Drafts are no longer allowed for this account. Allow those first.")
             : accounts;
     }
@@ -158,7 +182,7 @@ internal sealed class AccountCommands(IVault vault)
 
             // What was found out now counts; what another command noted for other folders stays.
             FolderValidity = answered.FolderValidity is { } found
-                ? new Dictionary<string, uint>((saved.FolderValidity ?? new Dictionary<string, uint>()).Where(p => !found.ContainsKey(p.Key)).Concat(found))
+                ? new FolderMarks((saved.FolderValidity ?? []).Where(p => !found.ContainsKey(p.Key)).Concat(found))
                 : saved.FolderValidity,
         };
         return capability switch
@@ -166,6 +190,11 @@ internal sealed class AccountCommands(IVault vault)
             Capability.Download => allowed with { DownloadFolder = answered.DownloadFolder },
             Capability.Draft => allowed with { DraftsFolder = answered.DraftsFolder, DisplayName = answered.DisplayName },
             Capability.Attach => allowed with { OutboxFolder = answered.OutboxFolder },
+            Capability.Send => allowed with
+            {
+                Outgoing = answered.Outgoing, SentFolder = answered.SentFolder,
+                AllowedRecipients = new((saved.AllowedRecipients ?? []).Union(answered.AllowedRecipients ?? [], StringComparer.OrdinalIgnoreCase)),
+            },
 
             Capability.Trash => allowed with { TrashFolder = answered.TrashFolder, DraftsFolder = answered.DraftsFolder },
             Capability.Organize => allowed with
@@ -198,7 +227,7 @@ internal sealed class AccountCommands(IVault vault)
     /// Notes which folder each confirmed one is now. A folder made later under the same name is another folder, and
     /// moves stop until the user confirms again. Null when it could not be found out.
     /// </summary>
-    private static async Task<Account?> WithValidityAsync(Account account, CancellationToken ct)
+    private static async Task<Account?> WithValidityAsync(Account account, CancellationToken ct, IReadOnlyList<string>? only = null)
     {
         await using var connections = new Connections();
         using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -206,7 +235,7 @@ internal sealed class AccountCommands(IVault vault)
         try
         {
             var validity = await connections.RunAsync(Gate.ForConnectionTest(account),
-                (client, token) => Folders.ValidityAsync(client, account.ConfirmedFolders(), token), limited.Token);
+                (client, token) => Folders.ValidityAsync(client, only ?? account.ConfirmedFolders(), token), limited.Token);
             // A folder that cannot be opened is left out. Moves then ask for the folders to be confirmed again.
             return account with { FolderValidity = validity };
         }
@@ -327,7 +356,7 @@ internal sealed class AccountCommands(IVault vault)
 
     private static async Task<Account?> AskDraftsAsync(Account account, CancellationToken ct)
     {
-        Console.WriteLine("The AI may then save drafts in your mailbox. It cannot send them, or change or delete existing ones.");
+        Console.WriteLine("The AI may then save drafts in your mailbox. This does not let it send them, or change or delete existing ones.");
         Console.WriteLine("Check recipients and text before you send a draft: an email the AI read may have misled it.");
         Console.WriteLine();
         var folders = await FoldersAsync(account, ct);
@@ -397,7 +426,7 @@ internal sealed class AccountCommands(IVault vault)
             return named.Path;
         }
 
-        usable.RemoveAll(f => UnsuitableFor(role, f, taken, folders));
+        usable.RemoveAll(f => Folders.UnsuitableFor(role, f, taken, folders));
         var suggestion = usable.FirstOrDefault(f => f.Path == earlier)?.Path ?? usable.FirstOrDefault(f => f.Role == role)?.Path ?? (required ? null : "-");
         var answer = Ask(what + (required ? "" : ", or - if there is none"), suggestion,
             v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "That folder does not exist or has another purpose. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
@@ -406,16 +435,240 @@ internal sealed class AccountCommands(IVault vault)
 
     /// <summary>The folder the server names for this purpose, unless it is also for something else.</summary>
     internal static FolderInfo? NamedByServer(IReadOnlyList<FolderInfo> folders, string role, IReadOnlyList<string> taken) =>
-        folders.FirstOrDefault(f => f.CanOpen && Printable(f.Path) == f.Path && f.Role == role && !f.Guessed && !UnsuitableFor(role, f, taken, folders));
+        folders.FirstOrDefault(f => f.CanOpen && Printable(f.Path) == f.Path && f.Role == role && !f.Guessed && !Folders.UnsuitableFor(role, f, taken, folders));
 
-    /// <summary>
-    /// The inbox, a folder chosen for something else, one that the server or its name says is (also) for something
-    /// else, or a folder inside such a folder. Folders inside the inbox are fine: some servers keep all folders there.
-    /// </summary>
-    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken, IReadOnlyList<FolderInfo> all) =>
-        folder.Role == "inbox" || taken.Contains(folder.Path) || folder.MayBe.Any(r => r != role)
-        || all.Any(a => a != folder && folder.Path.StartsWith(a.Path + a.Separator, StringComparison.OrdinalIgnoreCase)
-            && (taken.Contains(a.Path) || a.MayBe.Any(r => r is not ("inbox" or "archive"))));
+    private static async Task<Account?> AskSendingAsync(Account account, CancellationToken ct)
+    {
+        if (!account.Capabilities.HasFlag(Capability.Draft))
+        {
+            Console.WriteLine($"Only drafts can be sent, so allow those first: mailmcp account allow {account.Alias} draft");
+            return null;
+        }
+
+        Console.WriteLine("The AI may then send drafts that it made itself, only to recipients that you allow here.");
+        Console.WriteLine("Your AI client asks you about each email. A script or a setting in the client can answer for you, so allow only recipients who may safely get email from you.");
+        Console.WriteLine();
+
+        OutgoingServer server;
+        while (true)
+        {
+            var host = Ask("Outgoing (SMTP) server, as given by your mail host", account.Outgoing?.Host ?? account.Host,
+                v => Uri.CheckHostName(v) == UriHostNameType.Unknown ? "That is not a server name." : null);
+            var port = int.Parse(Ask("Port (465 or 587 are usual)", (account.Outgoing?.Port ?? 465).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                v => int.TryParse(v, out var p) && p is > 0 and < 65536 ? null : "Use a number from 1 to 65535."));
+            var tls = port == 465 ? TlsMode.Implicit
+                : Ask("Encryption: tls or starttls", "starttls", v => v is "tls" or "starttls" ? null : "Type tls or starttls.") == "tls" ? TlsMode.Implicit : TlsMode.StartTls;
+            var same = YesNo($"Sign in to {host}:{port} with the same user name and password as for reading email?", SuggestSamePassword(account, host, port));
+            var user = same ? null : Ask("User name", account.Outgoing?.UserName ?? account.UserName, _ => null);
+            var saved = account.Outgoing is { Password: not null } old && IsSameServer(old, host, port) && old.UserName == user ? old.Password : null;
+            var password = same ? null : saved is not null && YesNo("Use the saved password for it?", "y") ? saved : AskPassword();
+            server = new OutgoingServer(host, port, tls, user, password, SaveCopy: true);
+
+            Console.WriteLine();
+            if (await CheckOutgoingAsync(account with { Outgoing = server }, ct))
+            {
+                break;
+            }
+
+            Console.WriteLine();
+            if (!YesNo("Nothing was saved. Try again with other settings?", "y"))
+            {
+                return null;
+            }
+        }
+
+        Console.WriteLine();
+        if (await FoldersAsync(account, ct) is not { } folders)
+        {
+            return null;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("Some mail hosts put a copy of each sent email in Sent by themselves. Most do not.");
+        var save = YesNo("Should this program put a copy in Sent?", "y");
+        var sent = account.SentFolder;
+        if (save)
+        {
+            if (await WithValidityAsync(account, ct, sent is null ? [] : [sent]) is not { FolderValidity: { } marks })
+            {
+                return null;
+            }
+
+            // The earlier folder is offered again, so that one the mail host has made anew can be confirmed.
+            sent = KnownSent(account, folders, marks)
+                ?? AskSpecialFolder(folders, "sent", "Folder for sent mail", sent, required: true, Folders.ForOtherThanSent(account));
+            Console.WriteLine($"Copies are saved in: {Printable(sent!)}");
+        }
+
+        Console.WriteLine();
+        var before = account.AllowedRecipients?.Count ?? 0;
+        Console.WriteLine(before == 0 ? "Nobody can be written to yet. Start with your own address, to try it." : $"{before} recipients are allowed already.");
+        var added = NewRecipients(none => Ask("Allow a recipient: an address, or a whole domain as @example.com, or - when you are done",
+            none && before == 0 ? account.Address : "-", v => v == "-" ? null : RecipientProblem(v)));
+        return account with { Outgoing = server with { SaveCopy = save }, SentFolder = sent, AllowedRecipients = added };
+    }
+
+    /// <summary>Only the new ones. One that was removed in another window meanwhile must not come back.</summary>
+    /// <param name="ask">Gets whether nothing has been added yet.</param>
+    internal static RecipientList NewRecipients(Func<bool, string> ask)
+    {
+        var added = new RecipientList();
+        while (ask(added.Count == 0) is var entry && entry != "-")
+        {
+            if (ConfirmedDomain(entry))
+            {
+                added.Add(entry.ToLowerInvariant());
+            }
+        }
+
+        return added;
+    }
+
+    /// <summary>The folder for sent mail that was confirmed earlier. Null when it must be asked about again, as when a new folder has the old name.</summary>
+    internal static string? KnownSent(Account account, IReadOnlyList<FolderInfo> folders, FolderMarks now) =>
+        account.SentFolder is { } known && Folders.IsUsableForSent(account, folders, known)
+        && now.TryGetValue(known, out var mark) && account.FolderValidity is { } confirmed && confirmed.TryGetValue(known, out var old) && old == mark
+            ? known : null;
+
+    private static bool IsSameServer(OutgoingServer saved, string host, int port) => saved.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && saved.Port == port;
+
+    /// <summary>Null: no suggestion. Pressing Enter must not send the password for reading email to a server that has not had it before.</summary>
+    internal static string? SuggestSamePassword(Account account, string host, int port) =>
+        account.Outgoing is { } saved && IsSameServer(saved, host, port) ? (saved.UserName is null ? "y" : "n")
+        : host.Equals(account.Host, StringComparison.OrdinalIgnoreCase) && account.Outgoing?.UserName is null ? "y" : null;
+
+    private static async Task<bool> CheckOutgoingAsync(Account account, CancellationToken ct)
+    {
+        Console.WriteLine($"  Connecting to {account.Outgoing!.Host}:{account.Outgoing.Port} ...");
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limited.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await Submission.CheckAsync(account, null, limited.Token);
+            Console.WriteLine("  OK: encrypted connection, signed in. Nothing was sent.");
+            return true;
+        }
+        catch (MailError e)
+        {
+            Console.WriteLine($"  Failed ({e.Code}): {e.NextStep}");
+        }
+        catch (MailKit.Security.AuthenticationException)
+        {
+            Console.WriteLine("  Failed (auth_required): the server refused the user name or password.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Console.WriteLine("  Failed (timeout): the server did not answer. Check the server name and port.");
+        }
+        catch (Exception e) when (e is IOException or MailKit.ProtocolException or MailKit.CommandException or System.Net.Sockets.SocketException)
+        {
+            Console.WriteLine("  Failed (network): the server ended the connection or gave an answer that could not be used.");
+        }
+
+        return false;
+    }
+
+    /// <summary>Plain letters only, because some letters of other alphabets look the same.</summary>
+    internal static string? RecipientProblem(string entry) =>
+        DraftText.IsUsable(entry.StartsWith('@') ? "a" + entry : entry) && !entry.Any(c => c is '"' or '<' or '>' or ',' or ';' or '*')
+            ? null : "Give one address, such as kari@example.com, or a whole domain, such as @example.com.";
+
+    private static bool ConfirmedDomain(string entry) =>
+        !entry.StartsWith('@') || YesNo($"  This allows everyone with an address at {entry[1..]}. Do you know that they can all safely get email from you?", null);
+
+    private static bool YesNo(string question, string? suggestion) => Ask($"{question} (y/n)", suggestion, v => v is "y" or "n" ? null : "Type y or n.") == "y";
+
+    public int ListRecipients(string alias)
+    {
+        var account = vault.Load().Accounts.FirstOrDefault(a => a.Alias == alias) ?? throw NoSuchAccount();
+        var allowed = account.AllowedRecipients ?? [];
+        Console.WriteLine(allowed.Count == 0 ? $"'{alias}' may not send to anyone." : $"'{alias}' may send to:");
+        foreach (var entry in allowed.Order())
+        {
+            Console.WriteLine($"  {entry}");
+        }
+
+        if (!account.Capabilities.HasFlag(Capability.Send))
+        {
+            Console.WriteLine($"Sending is off. To allow it: mailmcp account allow {alias} send");
+        }
+
+        return 0;
+    }
+
+    public int AddRecipient(string alias, string entry)
+    {
+        // Otherwise an assistant that can run commands could add whoever it wants to write to.
+        RequireTerminal();
+        if (RecipientProblem(entry) is { } problem)
+        {
+            throw MailError.InvalidArgument(problem);
+        }
+
+        if (!ConfirmedDomain(entry))
+        {
+            Console.WriteLine("Nothing was changed.");
+            return 1;
+        }
+
+        ChangeRecipients(alias, list => list.Contains(entry, StringComparer.OrdinalIgnoreCase) ? list : [.. list, entry.ToLowerInvariant()]);
+        Console.WriteLine($"'{alias}' may now send to {entry}. This also applies to sessions that are already running.");
+        return 0;
+    }
+
+    public int RemoveRecipient(string alias, string entry)
+    {
+        var found = false;
+        var left = new RecipientList();
+        ChangeRecipients(alias, list =>
+        {
+            found = list.Contains(entry, StringComparer.OrdinalIgnoreCase);
+            return left = [.. list.Where(e => !e.Equals(entry, StringComparison.OrdinalIgnoreCase))];
+        });
+        Console.WriteLine(found ? RemovedText(alias, entry, left) : $"{entry} was not on the list. See: mailmcp recipients list {alias}");
+        return found ? 0 : 1;
+    }
+
+    internal static string RemovedText(string alias, string entry, RecipientList left) =>
+        entry.StartsWith('@') && left.Where(e => e.EndsWith(entry, StringComparison.OrdinalIgnoreCase)).ToList() is { Count: > 0 } single
+            ? $"'{alias}' may no longer send to everyone at {entry[1..]}, but still to: {string.Join(", ", single)}"
+        : !entry.StartsWith('@') && left.Allows(entry)
+            ? $"{entry} was removed from the list, but '{alias}' may STILL send to it, because the whole domain is allowed. To stop that: mailmcp recipients remove {alias} {entry[entry.LastIndexOf('@')..]}"
+        : $"'{alias}' may no longer send to {entry}.";
+
+    private void ChangeRecipients(string alias, Func<RecipientList, RecipientList> change) => vault.Update(accounts => accounts.Any(a => a.Alias == alias)
+        ? [.. accounts.Select(a => a.Alias == alias ? a with { AllowedRecipients = change(a.AllowedRecipients ?? []) } : a)]
+        : throw NoSuchAccount());
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public int ListSends(SendLog log)
+    {
+        var accounts = vault.Load().Accounts;
+        var sent = log.Entries().Where(e => e.MayHaveGone).ToList();
+        Console.WriteLine(sent.Count == 0 ? "Nothing has been sent." : $"The last {Math.Min(sent.Count, 50)} of {sent.Count}:");
+        foreach (var e in sent.TakeLast(50))
+        {
+            var what = e.State == SendState.Accepted ? "sent" : "uncertain, look in your Sent folder";
+            Console.WriteLine($"  {e.At.ToLocalTime():yyyy-MM-dd HH:mm}  {accounts.FirstOrDefault(a => a.Tag == e.AccountTag)?.Alias ?? "(removed account)"}  {e.DraftId}  {what}");
+        }
+
+        return 0;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static int ResetSends(SendLog log, Journal journal)
+    {
+        RequireTerminal();
+        Console.WriteLine("This starts a new list of sent emails. Drafts made until now can then only be sent in your mail program, because they may have been sent already.");
+        if (!YesNo("Continue?", null))
+        {
+            return 1;
+        }
+
+        log.Reset(journal.All());
+        Console.WriteLine("Done.");
+        return 0;
+    }
 
     private static Capability ParseCapability(string what) => what switch
     {
@@ -425,7 +678,8 @@ internal sealed class AccountCommands(IVault vault)
         "attach" => Capability.Attach,
         "organize" => Capability.Organize,
         "trash" => Capability.Trash,
-        _ => throw MailError.InvalidArgument("The permission must be read, download, draft, attach, organize or trash."),
+        "send" => Capability.Send,
+        _ => throw MailError.InvalidArgument("The permission must be read, download, draft, attach, organize, trash or send."),
     };
 
     private static void RequireTerminal()

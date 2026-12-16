@@ -652,7 +652,7 @@ public sealed class FakeImapServer : IAsyncDisposable
         return $"({Quote(part.ContentType.MediaType)} {Quote(part.ContentType.MediaSubtype)} {List(part.ContentType.Parameters)} {Quote(part.ContentId)} NIL \"{encoding}\" {encoded.Length}{lines} NIL {disposition} NIL NIL)";
     }
 
-    private static X509Certificate2 CreateCertificate()
+    internal static X509Certificate2 CreateCertificate()
     {
         using var key = RSA.Create(2048);
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);

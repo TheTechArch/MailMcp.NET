@@ -77,7 +77,7 @@
 | FR-COMP-08 | Approval for every send | Should | 6 | UC-11 | Without an accepted approval nothing is sent and the draft remains (SEC-18) |
 | FR-COMP-09 | Honest send result | Should | 6 | UC-11 | Result is `accepted`, `not_sent` or `unknown`; a connection dropped after the message data gives `unknown` and no retry |
 | FR-COMP-10 | No duplicate sends | Should | 6 | UC-11 | A draft is never submitted again after `accepted` or `unknown`, also across processes and restarts. After `not_sent`, a new attempt needs a new approval |
-| FR-COMP-11 | Sent copy handled per provider | Should | 6 | UC-11 | Setting `server`, `client` or `none`; failure to save the copy is reported separately from the send result |
+| FR-COMP-11 | Sent copy handled per provider | Should | 6 | UC-11 | The user chooses whether the program saves a copy, and the answer says only what the program did itself; failure to save the copy is reported separately from the send result |
 | FR-COMP-12 | Scheduled or bulk sending | Won't | - | - | Outside the product's purpose |
 
 ## Organization

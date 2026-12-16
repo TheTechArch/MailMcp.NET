@@ -13,8 +13,8 @@ namespace MailMcp.Mail;
 public sealed record DraftOutcome(JournalEntry Entry, string Account, MimeMessage? Message, IReadOnlyList<DraftFile> Files);
 
 /// <summary>
-/// Saves drafts in the folder the user confirmed. There is no code for sending, and none for changing or deleting an
-/// existing draft (ADR-0009).
+/// Saves drafts in the folder the user confirmed. There is no code here for changing or deleting an existing draft.
+/// Sending one is in <see cref="Sender"/> (ADR-0009).
 /// </summary>
 /// <remarks>
 /// A request is saved at most once. When the outcome is uncertain, a repeated call only looks for the draft. It never
@@ -86,17 +86,18 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, At
 
             if (programs > 0)
             {
-                leftOut.Add($"{programs} attachments of the original are programs or scripts and were left out. Tell the user.");
+                leftOut.Add(DraftText.ProgramsLeftOut(programs.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
 
             if (embedded > 0)
             {
-                leftOut.Add($"{embedded} images embedded in the text of the original were left out.");
+                leftOut.Add(DraftText.ImagesLeftOut(embedded.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
         }
 
         var (message, built) = DraftText.Build(account, request, original, files);
         IReadOnlyList<string> warnings = [.. built, .. leftOut];
+        var contentHash = Outgoing.HashOf(message);
 
         var appending = false;
         try
@@ -121,7 +122,7 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, At
                 var entry = new JournalEntry(
                     account.Tag, request.RequestId, hash, "d-" + RandomNumberGenerator.GetString("abcdefghijkmnpqrstuvwxyz23456789", 10),
                     message.MessageId!, account.DraftsFolder, DateTimeOffset.UtcNow, Saved: false, Ref: null,
-                    warnings.Count > 0 ? warnings : null, files.Count);
+                    warnings.Count > 0 ? warnings : null, files.Count, ContentHash: contentHash);
                 if (!journal.TryAdd(entry))
                 {
                     // Another call was faster, or the connection was lost and this runs a second time.

@@ -42,3 +42,4 @@ Approving D-03 and D-05 also means accepting these:
 | 2026-12-14 | Revised after three independent reviews ([summary](../discovery/review-summary.md)) |
 | 2026-12-14 | Recommendations for D-02, D-03, D-05, D-06 and D-07 changed after a review by Codex ([summary](../discovery/review-summary.md#fourth-review-codex)). The owner approved updating the documents, not the decisions |
 | 2026-12-14 | Owner decided D-02 and D-04, and approved a read-only pilot (D-03, parts of D-05 and D-06). Building starts |
+| 2026-12-15 | Owner approved building sending as in ADR-0009 (D-07): a question in the AI client for each email, allowed recipients, and limits |
