@@ -106,7 +106,7 @@ Drafts edited by a person are left to that person, who sends them in the mail pr
 
 ## Sending (phase 6)
 
-Built on 2026-12-15. Differences from the plan below: the content hash is computed when the draft is made, from the message in its saved form, and not from a copy read back. The state `Sending` is written before the server is contacted, so a program that ends any time after that leaves the draft as possibly sent. A call may take 4 minutes in all, so the wait for the answer after the message data is shorter than the 10 minutes of RFC 5321; a server that needs longer gives `unknown`. Code 530 is a refusal at every stage. Whether the mail host saves its own copy in Sent is not known to the program, so it only reports whether it saved one itself.
+Built on 2026-12-15. Differences from the plan below: the content hash is computed when the draft is made, from the message in its saved form, and not from a copy read back. The state `Sending` is written before the server is contacted, so a program that ends any time after that leaves the draft as possibly sent. A call may take 4 minutes in all, so the wait for the answer after the message data is shorter than the 10 minutes of RFC 5321; a server that needs longer gives `unknown`. Code 530 is a refusal at every stage. An address with letters other than a-z before the `@` cannot send, because that needs SMTPUTF8 all the way; such a domain name is encoded and works. Whether the mail host saves its own copy in Sent is not known to the program, so it only reports whether it saved one itself.
 
 ```mermaid
 stateDiagram-v2

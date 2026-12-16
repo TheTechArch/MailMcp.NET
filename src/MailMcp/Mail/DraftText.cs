@@ -38,11 +38,12 @@ public sealed record DraftRequest
 }
 
 /// <summary>Builds the message of a draft. Nothing here talks to a mail server.</summary>
-internal static class DraftText
+internal static partial class DraftText
 {
     private const int MaxRecipients = 50;
     private const int MaxReferences = 20;
 
+    private const string ForAssistant = " To include them, set includeOriginalAttachments and use a new requestId.";
     private const string IncludesHistory = "The forwarded text seems to include earlier messages of the conversation, which the new recipients will see. Tell the user.";
     private const string LongOriginal = "The original is very long, so its text is not complete in the draft.";
     private const string ManyParts = "The original has so many parts that some of its attachments may be missing in the draft. The user can forward it from their mail program instead.";
@@ -51,8 +52,23 @@ internal static class DraftText
     private const string OtherReplyAddress = "The sender asked for replies at another address than the one they wrote from. Tell the user.";
     private const string BadAddresses = "The original has addresses that cannot be used. They were left out.";
 
-    /// <summary>The warnings that may be shown when asking about sending. They come back from a plain file, so anything else in it is ignored.</summary>
-    internal static readonly IReadOnlyList<string> KnownWarnings = [IncludesHistory, LongOriginal, ManyParts, Forged, NewRecipients, OtherReplyAddress, BadAddresses];
+    private static readonly HashSet<string> KnownWarnings =
+    [
+        IncludesHistory, LongOriginal, ManyParts, Forged, NewRecipients, OtherReplyAddress, BadAddresses,
+        LeftOut("#"), ProgramsLeftOut("#"), ImagesLeftOut("#"),
+    ];
+
+    private static string LeftOut(string count) => $"The original has {count} attachments that are not in the draft.{ForAssistant}";
+    internal static string ProgramsLeftOut(string count) => $"{count} attachments of the original are programs or scripts and were left out. Tell the user.";
+    internal static string ImagesLeftOut(string count) => $"{count} images embedded in the text of the original were left out.";
+
+    /// <summary>The warnings to show when asking about sending. They come back from a plain file, so anything else in it is ignored.</summary>
+    internal static IEnumerable<string> ForUser(IEnumerable<string> warnings) =>
+        warnings.Where(w => KnownWarnings.Contains(Number().Replace(w, "#", 1)))
+            .Select(w => w.Replace(ForAssistant, "", StringComparison.Ordinal).Replace(" Tell the user.", "", StringComparison.Ordinal));
+
+    [System.Text.RegularExpressions.GeneratedRegex("[0-9]{1,5}")]
+    private static partial System.Text.RegularExpressions.Regex Number();
 
     public static (MimeMessage Message, IReadOnlyList<string> Warnings) Build(
         Account account, DraftRequest request, MessageText? original, IReadOnlyList<DraftFile> files)
@@ -87,7 +103,7 @@ internal static class DraftText
 
             if (!request.IncludeOriginalAttachments && original.Attachments.Count(a => !a.Inline) is > 0 and var left)
             {
-                warnings.Add($"The original has {left} attachments that are not in the draft. To include them, set includeOriginalAttachments and use a new requestId.");
+                warnings.Add(LeftOut(left.ToString(CultureInfo.InvariantCulture)));
             }
         }
         else if (original is not null)

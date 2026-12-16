@@ -9,7 +9,8 @@ using MimeKit;
 namespace MailMcp.Mail;
 
 /// <param name="Reason">Why it was not sent, or why it is uncertain. Null when it was accepted.</param>
-internal sealed record SubmissionResult(SendState State, MailError? Reason);
+/// <param name="PasswordRefused">The server refused the sign-in itself, so trying again soon could lock the account.</param>
+internal sealed record SubmissionResult(SendState State, MailError? Reason, bool PasswordRefused = false);
 
 /// <summary>Hands one message to the outgoing server, over a connection of its own (SEC-25).</summary>
 internal static class Submission
@@ -28,7 +29,13 @@ internal static class Submission
         Account account, MimeMessage message, int size, IReadOnlyList<MailboxAddress> recipients, Action check,
         RemoteCertificateValidationCallback? checkForTests, CancellationToken ct)
     {
-        var request = new Request(message, new MailboxAddress("", new MailboxAddress("", account.Address).GetAddress(idnEncode: true)), recipients, check);
+        var sender = new MailboxAddress("", account.Address).GetAddress(idnEncode: true);
+        if (!sender.All(char.IsAscii))
+        {
+            return NotSent("sender_refused", "The account's address has letters other than a-z before the @, and not every mail server takes that. The draft is kept, and the user can send it in their mail program.");
+        }
+
+        var request = new Request(message, new MailboxAddress("", sender), recipients, check);
         try
         {
             var (client, traffic) = await OpenAsync(account, checkForTests, ct, check);
@@ -75,7 +82,7 @@ internal static class Submission
         }
         catch (AuthenticationException e)
         {
-            return new(SendState.NotSent, SignInRefused(account, e));
+            return new(SendState.NotSent, SignInRefused(account, e), PasswordRefused: true);
         }
         catch (OperationCanceledException e)
         {

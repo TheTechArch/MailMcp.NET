@@ -275,6 +275,7 @@ public static class TextExtractor
             // The two joiners only shape letters and emoji. The fillers are letters without a visible form.
             RemoveInvisible(rune.ToString(), out var removed);
             if (removed > 0 || rune.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0
+                || Rune.GetUnicodeCategory(rune) is UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
                 || (Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format && rune.Value is not (0x200C or 0x200D)))
             {
                 output.Append(CultureInfo.InvariantCulture, $"[U+{rune.Value:X4}]");

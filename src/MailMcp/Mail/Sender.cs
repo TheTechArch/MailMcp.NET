@@ -34,6 +34,9 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
     internal const int MaxTextShown = 6000;
     private static readonly TimeSpan ApprovalTime = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long a no to an old question still counts. A yes counts for <see cref="ApprovalTime"/>.</summary>
+    private static readonly TimeSpan RefusalTime = TimeSpan.FromHours(12);
     private static readonly TimeSpan AfterSending = TimeSpan.FromSeconds(60);
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -41,7 +44,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     /// <summary>What was asked. Kept here and not in the client, so that a changed or repeated answer finds nothing.</summary>
     private readonly ConcurrentDictionary<string, Pending> _pending = new();
 
-    private sealed record Pending(string AccountTag, string DraftId, string Hash, DateTimeOffset Date, string Boundary, long AskedAt, string Question);
+    private sealed record Pending(string AccountTag, string DraftId, string Hash, string ContentHash, DateTimeOffset Date, string Boundary, long AskedAt, string Question);
 
     /// <summary>Checks everything that can be checked before disturbing the user.</summary>
     public async Task<(SendOutcome? Outcome, Question? Question)> AskAsync(string draftId, CancellationToken ct)
@@ -58,18 +61,26 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             return (problem, null);
         }
 
+        // Only now is it certain that the draft has this content.
+        if (Earlier(grant.Account, entry, outgoing.ContentHash) is { } same)
+        {
+            return (same, null);
+        }
+
         var date = DateTimeOffset.FromUnixTimeSeconds(_time.GetUtcNow().ToUnixTimeSeconds()).ToLocalTime();
         var boundary = "=-" + RandomNumberGenerator.GetString("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789", 24);
         var (_, hash, _) = outgoing.Build(date, boundary);
 
         var question = log.Ask(grant.Account.Tag, draftId, outgoing.ContentHash, entry.Created);
-        foreach (var old in _pending.Where(p => IsLate(p.Value) || p.Value.DraftId == draftId))
+
+        // An earlier question about the same draft stays, so that a no to it still counts. The list refuses a yes to it.
+        foreach (var old in _pending.Where(p => _time.GetElapsedTime(p.Value.AskedAt) > RefusalTime))
         {
             _pending.TryRemove(old);
         }
 
         var key = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
-        _pending[key] = new(grant.Account.Tag, draftId, hash, date, boundary, _time.GetTimestamp(), question);
+        _pending[key] = new(grant.Account.Tag, draftId, hash, outgoing.ContentHash, date, boundary, _time.GetTimestamp(), question);
         return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? []), hash));
     }
 
@@ -90,19 +101,31 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         if (approved == false)
         {
             // Another session may have sent it before the user said no here.
-            return log.Decline(account.Tag, draftId, entry.ContentHash) is { } tooLate ? Repeated(account, entry, tooLate) : new(account.Alias, draftId, SendState.NotSent,
+            SendEntry? earlierSend;
+            try
+            {
+                earlierSend = log.Decline(account.Tag, draftId, pending.ContentHash);
+            }
+            catch
+            {
+                // The no was not saved, so the same answer may be given again.
+                _pending.TryAdd(key, pending);
+                throw;
+            }
+
+            return earlierSend is { } tooLate ? Repeated(account, entry, tooLate) : new(account.Alias, draftId, SendState.NotSent,
                 new("approval_declined", "The user said no. The draft is kept. Do not ask again. Ask the user in the conversation what they want changed."));
+        }
+
+        if (Earlier(account, entry, pending.ContentHash) is { } earlier)
+        {
+            return earlier;
         }
 
         if (approved is null)
         {
             return new(account.Alias, draftId, SendState.NotSent,
                 new("approval_cancelled", "The question was closed without an answer, or could not be shown. The draft is kept. The user can also send it in their mail program."));
-        }
-
-        if (Earlier(account, entry) is { } earlier)
-        {
-            return earlier;
         }
 
         // Read again: it may have been changed or deleted while the user was reading the question.
@@ -118,10 +141,15 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             throw Changed(null);
         }
 
-        // A process that ends from here on leaves the draft as possibly sent.
-        log.Begin(account.Tag, draftId, outgoing.ContentHash, entry.Created, pending.Question);
-        var result = await Submission.SendAsync(account, message, size, outgoing.Recipients, grant.Recheck, connections.CertificateCheckForTests, ct);
-        FinishQuietly(account, draftId, result.Reason?.Code == "auth_required" ? SendState.SignInRefused : result.State);
+        SubmissionResult result;
+        using (log.OneAtATime(account.Tag))
+        {
+            // A process that ends from here on leaves the draft as possibly sent.
+            log.Begin(account.Tag, draftId, outgoing.ContentHash, entry.Created, pending.Question);
+            result = await Submission.SendAsync(account, message, size, outgoing.Recipients, grant.Recheck, connections.CertificateCheckForTests, ct);
+            FinishQuietly(account, draftId, result.PasswordRefused ? SendState.SignInRefused : result.State);
+        }
+
         if (result.State != SendState.Accepted)
         {
             return new(account.Alias, draftId, result.State, result.Reason, message.MessageId);
@@ -155,11 +183,19 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             throw new MailError("draft_not_ours", "This is not a draft that can be sent from here. Only drafts made with mail_create_draft can be sent, and not those made with an older version of this program. The user can send it in their mail program.");
         }
 
+        // The list of drafts is a plain file. It must not point at another account or at mail outside the drafts folder.
+        var reference = MessageRef.Parse(entry.Ref);
+        if (reference.Tag != account.Tag || reference.Folder != account.DraftsFolder)
+        {
+            throw Changed(null);
+        }
+
         return (gate.Demand(account.Alias, Capability.Send), entry);
     }
 
-    private SendOutcome? Earlier(Account account, JournalEntry entry) =>
-        log.Earlier(account.Tag, entry.DraftId, entry.ContentHash) is { } earlier ? Repeated(account, entry, earlier) : null;
+    /// <param name="content">Only when the draft was read and has it. What the list of drafts says about it proves nothing.</param>
+    private SendOutcome? Earlier(Account account, JournalEntry entry, string? content = null) =>
+        log.Earlier(account.Tag, entry.DraftId, content) is { } earlier ? Repeated(account, entry, earlier) : null;
 
     private static SendOutcome Repeated(Account account, JournalEntry entry, SendEntry earlier) =>
         earlier.State == SendState.Accepted
@@ -235,6 +271,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
                 }
 
                 var folder = await Folders.FindAsync(client, sent, token);
+                grant.Recheck();
                 begun = true;
                 await folder.AppendAsync(Outgoing.Format, new AppendRequest(message, MessageFlags.Seen), token);
                 return "saved";
@@ -263,7 +300,14 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         {
             var reference = MessageRef.Parse(entry.Ref!);
             var (changes, _) = await organizer.TrashAsync(gate.Demand(reference, Capability.Trash), [reference], ct);
-            return changes is [{ Outcome: var outcome }] ? outcome switch { "done" => "moved_to_trash", "unknown" => "unknown", _ => Still } : "unknown";
+            return changes is [{ Outcome: var outcome }] ? outcome switch
+            {
+                "done" => "moved_to_trash",
+                "unknown" => "unknown",
+
+                // Gone, so somebody else has moved or deleted it.
+                _ => changes[0].Reason?.Code == "stale_reference" ? "unknown" : Still,
+            } : "unknown";
         }
         catch (MailError)
         {
@@ -294,7 +338,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             text.Append("Cc: ").Append(Person(cc)).Append('\n');
         }
 
-        text.Append("From: ").Append(account.Address).Append('\n');
+        text.Append("From: ").Append(Person(mail.From)).Append('\n');
         text.Append("Subject: ").Append(Line(mail.Subject)).Append('\n');
         if (mail.Files.Count == 0)
         {
@@ -306,7 +350,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             text.Append(CultureInfo.InvariantCulture, $"Attachment: {Line(file.Name)} ({Math.Max(1, file.Content.Length / 1024)} KB)\n");
         }
 
-        foreach (var warning in warnings.Where(DraftText.KnownWarnings.Contains))
+        foreach (var warning in DraftText.ForUser(warnings))
         {
             text.Append("Note: ").Append(warning).Append('\n');
         }
@@ -336,7 +380,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         }
 
         // Never cut: the end of a file name says what kind of file it is.
-        string Line(string value) => Show(value.ReplaceLineEndings(" ").Replace('\t', ' ')).Trim();
+        string Line(string value) => Show(value).ReplaceLineEndings(" ").Replace('\t', ' ').Trim();
 
         string Person(MailboxAddress person) =>
             string.IsNullOrWhiteSpace(person.Name) ? person.Address : $"{person.Address} (named \"{Line(person.Name)}\")";

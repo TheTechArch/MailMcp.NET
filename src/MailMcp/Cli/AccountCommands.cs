@@ -467,7 +467,7 @@ internal sealed class AccountCommands(IVault vault)
                 v => int.TryParse(v, out var p) && p is > 0 and < 65536 ? null : "Use a number from 1 to 65535."));
             var tls = port == 465 ? TlsMode.Implicit
                 : Ask("Encryption: tls or starttls", "starttls", v => v is "tls" or "starttls" ? null : "Type tls or starttls.") == "tls" ? TlsMode.Implicit : TlsMode.StartTls;
-            var same = YesNo($"Sign in to {host} with the same user name and password as for reading email?", SuggestSamePassword(account, host, port));
+            var same = YesNo($"Sign in to {host}:{port} with the same user name and password as for reading email?", SuggestSamePassword(account, host, port));
             var user = same ? null : Ask("User name", account.Outgoing?.UserName ?? account.UserName, _ => null);
             var saved = account.Outgoing is { Password: not null } old && IsSameServer(old, host, port) && old.UserName == user ? old.Password : null;
             var password = same ? null : saved is not null && YesNo("Use the saved password for it?", "y") ? saved : AskPassword();
@@ -495,7 +495,12 @@ internal sealed class AccountCommands(IVault vault)
         Console.WriteLine();
         Console.WriteLine("Some mail hosts put a copy of each sent email in Sent by themselves. Most do not.");
         var save = YesNo("Should this program put a copy in Sent?", "y");
-        var sent = account.SentFolder is { } known && Folders.IsUsableForSent(folders, known) ? known : null;
+        if (await WithValidityAsync(account, ct, account.SentFolder is { } confirmed ? [confirmed] : []) is not { FolderValidity: { } marks })
+        {
+            return null;
+        }
+
+        var sent = KnownSent(account, folders, marks);
         if (save)
         {
             sent ??= AskSpecialFolder(folders, "sent", "Folder for sent mail", null, required: true, [.. account.ConfirmedFolders()]);
@@ -526,12 +531,18 @@ internal sealed class AccountCommands(IVault vault)
         return added;
     }
 
+    /// <summary>The folder for sent mail that was confirmed earlier. Null when it must be asked about again, as when a new folder has the old name.</summary>
+    internal static string? KnownSent(Account account, IReadOnlyList<FolderInfo> folders, FolderMarks now) =>
+        account.SentFolder is { } known && Folders.IsUsableForSent(folders, known)
+        && now.TryGetValue(known, out var mark) && account.FolderValidity is { } confirmed && confirmed.TryGetValue(known, out var old) && old == mark
+            ? known : null;
+
     private static bool IsSameServer(OutgoingServer saved, string host, int port) => saved.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && saved.Port == port;
 
     /// <summary>Null: no suggestion. Pressing Enter must not send the password for reading email to a server that has not had it before.</summary>
     internal static string? SuggestSamePassword(Account account, string host, int port) =>
         account.Outgoing is { } saved && IsSameServer(saved, host, port) ? (saved.UserName is null ? "y" : "n")
-        : host.Equals(account.Host, StringComparison.OrdinalIgnoreCase) ? "y" : null;
+        : host.Equals(account.Host, StringComparison.OrdinalIgnoreCase) && account.Outgoing?.UserName is null ? "y" : null;
 
     private static async Task<bool> CheckOutgoingAsync(Account account, CancellationToken ct)
     {

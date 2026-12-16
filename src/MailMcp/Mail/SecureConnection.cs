@@ -61,11 +61,26 @@ internal static class SecureConnection
                 throw new MailError("tls_failed", "The connection is not encrypted, so the password was not sent.");
             }
 
-            client.AuthenticationMechanisms.Remove("XOAUTH2");
-            client.AuthenticationMechanisms.Remove("OAUTHBEARER");
             beforeSignIn?.Invoke();
             signingIn = true;
-            await client.AuthenticateAsync(userName, password, ct);
+
+            // Given only a name and a password, the library tries every method in turn, and a server counts each as a
+            // wrong password. The connection is encrypted, so the plain methods are safe.
+            if (client.AuthenticationMechanisms.Contains("PLAIN"))
+            {
+                await client.AuthenticateAsync(new SaslMechanismPlain(userName, password), ct);
+            }
+            else if (client.AuthenticationMechanisms.Contains("LOGIN"))
+            {
+                await client.AuthenticateAsync(new SaslMechanismLogin(userName, password), ct);
+            }
+            else
+            {
+                client.AuthenticationMechanisms.Remove("XOAUTH2");
+                client.AuthenticationMechanisms.Remove("OAUTHBEARER");
+                await client.AuthenticateAsync(userName, password, ct);
+            }
+
             return (client, traffic);
         }
         catch (Exception e)

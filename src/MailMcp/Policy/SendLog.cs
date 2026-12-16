@@ -114,7 +114,28 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
     });
 
     public void Finish(string accountTag, string draftId, SendState state) => Change(data =>
-        [.. data.Entries.Select(e => e.AccountTag == accountTag && e.DraftId == draftId && e.State == SendState.Sending ? e with { State = state } : e)]);
+        [.. data.Entries.Select(e => e.AccountTag != accountTag || e.DraftId != draftId || e.State != SendState.Sending ? e
+
+            // The pause counts from the refusal, and connecting may have taken a while.
+            : e with { State = state, At = state == SendState.SignInRefused ? _time.GetUtcNow() : e.At })]);
+
+    /// <summary>
+    /// Held from before the attempt is noted until its outcome is. Otherwise two emails at once could both try a wrong
+    /// password before either has noted that it was refused.
+    /// </summary>
+    public IDisposable OneAtATime(string accountTag)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            return UserFolder.Lock(Path.Combine(folder, $"sending-{accountTag}.lock"),
+                () => new MailError("busy", "Another email is being sent from this account, so this one was not sent. Call the tool again in a moment to ask the user once more."));
+        }
+        catch (UnauthorizedAccessException e)
+        {
+            throw Unusable(e);
+        }
+    }
 
     /// <summary>The user has just signed in with the settings in a terminal.</summary>
     public void SignInWorks(string accountTag) => Change(data =>
@@ -126,7 +147,20 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
     {
         Directory.CreateDirectory(folder);
         using var held = Lock();
-        Save(new(0, _time.GetUtcNow(), [], [.. drafts.SelectMany(d => new[] { d.DraftId, d.ContentHash }).OfType<string>()]));
+
+        // Also what the old list still tells, because the list of drafts may have lost some.
+        SendLogData? old = null;
+        try
+        {
+            old = ReadFile();
+        }
+        catch (MailError)
+        {
+        }
+
+        var sent = (old?.Entries ?? []).Where(e => e.MayHaveGone).SelectMany(e => new[] { e.DraftId, e.Content });
+        Save(new(0, _time.GetUtcNow(), [],
+            [.. drafts.SelectMany(d => new[] { d.DraftId, d.ContentHash }).Concat(sent).Concat(old?.Refused ?? []).OfType<string>().Distinct()]));
     }
 
     private void Demand(SendLogData data, string accountTag, string draftId, string? content, DateTimeOffset created)
@@ -184,9 +218,12 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
             using var held = Lock();
             var data = Load();
             var old = _time.GetUtcNow() - TimeSpan.FromDays(2);
+            var entries = change(data);
 
-            // What may have gone out is kept for good.
-            Save(data with { Entries = [.. change(data).Where(e => e.MayHaveGone || e.At > old)] });
+            // What may have gone out is kept for good. The rest goes only when everything about the draft is old, because
+            // the newest question decides, and after a change of the clock it need not have the latest time.
+            var recent = entries.Where(e => e.At > old).Select(e => (e.AccountTag, e.DraftId)).ToHashSet();
+            Save(data with { Entries = [.. entries.Where(e => e.MayHaveGone || recent.Contains((e.AccountTag, e.DraftId)))] });
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
         {
@@ -197,23 +234,22 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
     private FileStream Lock() => UserFolder.Lock(Path.Combine(folder, "sends.lock"),
         () => new MailError("busy", "Another mailmcp process is sending. Try again."));
 
-    private SendLogData Load()
+    private SendLogData Load() => ReadFile() is var data && data.Generation < generations.Get() ? throw Unusable(null) : data;
+
+    private SendLogData ReadFile()
     {
-        SendLogData data;
         try
         {
-            data = JsonSerializer.Deserialize<SendLogData>(ProtectedData.Unprotect(File.ReadAllBytes(_path), Purpose, DataProtectionScope.CurrentUser)) ?? throw new JsonException();
+            return JsonSerializer.Deserialize<SendLogData>(ProtectedData.Unprotect(File.ReadAllBytes(_path), Purpose, DataProtectionScope.CurrentUser)) ?? throw new JsonException();
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
-            data = new(0, DateTimeOffset.MinValue, []);
+            return new(0, DateTimeOffset.MinValue, []);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or JsonException)
         {
             throw Unusable(e);
         }
-
-        return data.Generation < generations.Get() ? throw Unusable(null) : data;
     }
 
     private void Save(SendLogData data)

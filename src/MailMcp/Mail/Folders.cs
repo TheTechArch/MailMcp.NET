@@ -87,7 +87,9 @@ internal static class Folders
     /// <summary>Whether copies of sent mail can go there. Not when it is now marked for something else, or the server names another folder for sent mail.</summary>
     public static bool IsUsableForSent(IReadOnlyList<FolderInfo> folders, string path) =>
         folders.FirstOrDefault(f => f.Path == path) is { CanOpen: true } folder
-        && folder.MayBe.All(r => r is "sent" or "inbox" or "archive")
+        && folder.MayBe.All(r => r is "sent" or "inbox")
+        && !folders.Any(f => f.Path != path && path.StartsWith(f.Path + f.Separator, StringComparison.OrdinalIgnoreCase)
+            && f.MayBe.Any(r => r is "drafts" or "junk" or "trash" or "outbox"))
         && !folders.Any(f => f is { Role: "sent", Guessed: false } && f.Path != path);
 
     private static string? RoleFromServer(IMailFolder folder) =>

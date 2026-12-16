@@ -65,7 +65,8 @@ internal sealed record Outgoing
             return null;
         }
 
-        return !text.IsPlain || text.IsAttachment ? null : new Outgoing
+        // We never mark text as flowed. With the mark, mail programs join its lines differently.
+        return !text.IsPlain || text.IsAttachment || text.ContentType.Parameters.Contains("format") || text.ContentType.Parameters.Contains("delsp") ? null : new Outgoing
         {
             From = Plain(from), To = [.. message.To.Mailboxes.Select(Plain)], Cc = [.. message.Cc.Mailboxes.Select(Plain)], Subject = message.Subject ?? "",
             MessageId = message.MessageId, InReplyTo = message.InReplyTo, References = [.. message.References],

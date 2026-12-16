@@ -86,12 +86,12 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, At
 
             if (programs > 0)
             {
-                leftOut.Add($"{programs} attachments of the original are programs or scripts and were left out. Tell the user.");
+                leftOut.Add(DraftText.ProgramsLeftOut(programs.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
 
             if (embedded > 0)
             {
-                leftOut.Add($"{embedded} images embedded in the text of the original were left out.");
+                leftOut.Add(DraftText.ImagesLeftOut(embedded.ToString(System.Globalization.CultureInfo.InvariantCulture)));
             }
         }
 

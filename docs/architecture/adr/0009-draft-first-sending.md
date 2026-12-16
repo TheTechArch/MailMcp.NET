@@ -18,8 +18,9 @@ Status: Accepted · Date: 2026-12-14, updated 2026-12-15
 **As built.**
 - The state that goes through the client is only a random key. What was asked (draft, hash of the final message, account, expiry) stays in the server process, so an altered, repeated or late answer finds nothing. This replaces the keyed hash first planned. An approval does not survive a restart.
 - The final message is built from the checked fields of the draft, not copied from it, so nothing that a server or program added is sent.
-- Each question has a number in the list of sent emails, which all sessions share. Only the newest question about a draft can be answered with yes, and a no ends them all.
+- Each question has a number in the list of sent emails, which all sessions share. Only the newest question about a draft can be answered with yes, and a no to any of them, also an old one, ends them all.
 - The list knows an email by its content as well as by its draft ID, because the list of drafts is a plain file.
+- One email at a time is handed over per account, and each attempt to sign in uses one method, so that a wrong password is tried once and not several times.
 - A copy in Sent is saved by us unless the user says that the mail host does it.
 - After sending, the draft is moved to Trash if that is allowed. Otherwise the answer says that it is still there.
 

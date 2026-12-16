@@ -65,7 +65,7 @@ public sealed class Connections : IAsyncDisposable
                     if (!reused)
                     {
                         slot.Close();
-                        (slot.Client, slot.Traffic) = await ConnectAsync(account, ct);
+                        (slot.Client, slot.Traffic) = await ConnectAsync(account, grant.Recheck, ct);
                     }
 
                     slot.Traffic!.Restart(files ? LimitedStream.FileLimit : LimitedStream.Limit);
@@ -111,8 +111,8 @@ public sealed class Connections : IAsyncDisposable
         }
     }
 
-    private Task<(ImapClient, LimitedStream)> ConnectAsync(Account account, CancellationToken ct) =>
-        SecureConnection.OpenAsync(new ImapClient(), "IMAP", account.Host, account.Port, account.Tls, account.UserName, account.Password, CertificateCheckForTests, ct);
+    private Task<(ImapClient, LimitedStream)> ConnectAsync(Account account, Action beforeSignIn, CancellationToken ct) =>
+        SecureConnection.OpenAsync(new ImapClient(), "IMAP", account.Host, account.Port, account.Tls, account.UserName, account.Password, CertificateCheckForTests, ct, beforeSignIn);
 
     private Slot SlotFor(string tag)
     {
