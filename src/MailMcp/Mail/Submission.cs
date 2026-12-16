@@ -29,12 +29,7 @@ internal static class Submission
         Account account, MimeMessage message, int size, IReadOnlyList<MailboxAddress> recipients, Action check,
         RemoteCertificateValidationCallback? checkForTests, CancellationToken ct)
     {
-        var sender = new MailboxAddress("", account.Address).GetAddress(idnEncode: true);
-        if (!sender.All(char.IsAscii))
-        {
-            return NotSent("sender_refused", "The account's address has letters other than a-z before the @, and not every mail server takes that. The draft is kept, and the user can send it in their mail program.");
-        }
-
+        var sender = SenderAddress(account);
         var request = new Request(message, new MailboxAddress("", sender), recipients, check);
         try
         {
@@ -82,7 +77,7 @@ internal static class Submission
         }
         catch (AuthenticationException e)
         {
-            return new(SendState.NotSent, SignInRefused(account, e), PasswordRefused: true);
+            return new(SendState.NotSent, SignInRefused(account, e), PasswordRefused: e is not MethodRefusedException);
         }
         catch (OperationCanceledException e)
         {
@@ -93,6 +88,11 @@ internal static class Submission
             return NotSent("network", "The connection to the outgoing mail server was lost before the email was handed over. The draft is kept.", e);
         }
     }
+
+    /// <summary>Checked before the user is asked, too.</summary>
+    internal static string SenderAddress(Account account) =>
+        new MailboxAddress("", account.Address).GetAddress(idnEncode: true) is var address && address.All(char.IsAscii) ? address
+            : throw new MailError("sender_refused", "The account's address has letters other than a-z before the @, and not every mail server takes that. The draft is kept, and the user can send it in their mail program.");
 
     internal static MailError SignInRefused(Account account, Exception? cause) => new("auth_required",
         $"The outgoing mail server refused the sign-in. The draft is kept. The user can check the settings in a terminal with: mailmcp account allow {account.Alias} send", cause);
@@ -105,14 +105,15 @@ internal static class Submission
         }
 
         // Without a name of its own, the library tells the server this computer's address in the local network.
-        return await SecureConnection.OpenAsync(new Client { LocalDomain = "[127.0.0.1]" }, "SMTP", server.Host, server.Port, server.Tls,
-            server.UserName ?? account.UserName, server.UserName is null ? account.Password : server.Password ?? "", checkForTests, ct, beforeSignIn);
+        var replies = new ReplyCode();
+        return await SecureConnection.OpenAsync(new Client(replies) { LocalDomain = "[127.0.0.1]" }, "SMTP", server.Host, server.Port, server.Tls,
+            server.UserName ?? account.UserName, server.UserName is null ? account.Password : server.Password ?? "", checkForTests, ct, beforeSignIn, replies);
     }
 
     private static SubmissionResult NotSent(string code, string nextStep, Exception? cause = null) =>
         new(SendState.NotSent, new MailError(code, nextStep, cause));
 
-    private sealed class Client : SmtpClient
+    private sealed class Client(ReplyCode replies) : SmtpClient(replies)
     {
         /// <summary>The message is in its final form already. Any change now would not be what the user approved.</summary>
         protected override void Prepare(FormatOptions options, MimeMessage message, EncodingConstraint constraint, int maxLineLength)

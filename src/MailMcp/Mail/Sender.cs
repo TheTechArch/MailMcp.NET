@@ -34,9 +34,6 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
     internal const int MaxTextShown = 6000;
     private static readonly TimeSpan ApprovalTime = TimeSpan.FromMinutes(5);
-
-    /// <summary>How long a no to an old question still counts. A yes counts for <see cref="ApprovalTime"/>.</summary>
-    private static readonly TimeSpan RefusalTime = TimeSpan.FromHours(12);
     private static readonly TimeSpan AfterSending = TimeSpan.FromSeconds(60);
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -54,6 +51,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         {
             return (earlier, null);
         }
+
+        Submission.SenderAddress(grant.Account);
 
         var outgoing = await LoadAsync(grant, entry, ct);
         if (Problem(grant.Account, entry, outgoing) is { } problem)
@@ -73,12 +72,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         var question = log.Ask(grant.Account.Tag, draftId, outgoing.ContentHash, entry.Created);
 
-        // An earlier question about the same draft stays, so that a no to it still counts. The list refuses a yes to it.
-        foreach (var old in _pending.Where(p => _time.GetElapsedTime(p.Value.AskedAt) > RefusalTime))
-        {
-            _pending.TryRemove(old);
-        }
-
+        // Earlier questions stay for as long as the program runs, so that a no to one of them always counts. A yes does
+        // not: it is too late, or the list refuses it. The limit on questions keeps this small.
         var key = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
         _pending[key] = new(grant.Account.Tag, draftId, hash, outgoing.ContentHash, date, boundary, _time.GetTimestamp(), question);
         return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? []), hash));
@@ -183,13 +178,6 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             throw new MailError("draft_not_ours", "This is not a draft that can be sent from here. Only drafts made with mail_create_draft can be sent, and not those made with an older version of this program. The user can send it in their mail program.");
         }
 
-        // The list of drafts is a plain file. It must not point at another account or at mail outside the drafts folder.
-        var reference = MessageRef.Parse(entry.Ref);
-        if (reference.Tag != account.Tag || reference.Folder != account.DraftsFolder)
-        {
-            throw Changed(null);
-        }
-
         return (gate.Demand(account.Alias, Capability.Send), entry);
     }
 
@@ -230,7 +218,13 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     {
         try
         {
+            // The list of drafts is a plain file. It must not point at another account or at mail outside the drafts folder.
             var reference = MessageRef.Parse(entry.Ref!);
+            if (reference.Tag != grant.Account.Tag || reference.Folder != grant.Account.DraftsFolder)
+            {
+                throw Changed(null);
+            }
+
             return await connections.RunAsync(grant, async (client, token) =>
             {
                 var (folder, summary) = await Folders.OpenMessageAsync(client, reference, new(MessageSummaryItems.UniqueId | MessageSummaryItems.Flags), token);
@@ -265,7 +259,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
                 // A folder made later under the same name may have another purpose.
                 var now = await Folders.ValidityAsync(client, [sent], token);
                 if (!now.TryGetValue(sent, out var validity) || grant.Account.FolderValidity?.GetValueOrDefault(sent) != validity
-                    || !Folders.IsUsableForSent(await Folders.ListAsync(client, token), sent))
+                    || !Folders.IsUsableForSent(grant.Account, await Folders.ListAsync(client, token), sent))
                 {
                     return "failed";
                 }
@@ -339,6 +333,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         }
 
         text.Append("From: ").Append(Person(mail.From)).Append('\n');
+        text.Append("Account: ").Append(account.Alias).Append('\n');
         text.Append("Subject: ").Append(Line(mail.Subject)).Append('\n');
         if (mail.Files.Count == 0)
         {

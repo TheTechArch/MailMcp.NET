@@ -85,12 +85,23 @@ internal static class Folders
     }
 
     /// <summary>Whether copies of sent mail can go there. Not when it is now marked for something else, or the server names another folder for sent mail.</summary>
-    public static bool IsUsableForSent(IReadOnlyList<FolderInfo> folders, string path) =>
+    public static bool IsUsableForSent(Account account, IReadOnlyList<FolderInfo> folders, string path) =>
         folders.FirstOrDefault(f => f.Path == path) is { CanOpen: true } folder
-        && folder.MayBe.All(r => r is "sent" or "inbox")
-        && !folders.Any(f => f.Path != path && path.StartsWith(f.Path + f.Separator, StringComparison.OrdinalIgnoreCase)
-            && f.MayBe.Any(r => r is "drafts" or "junk" or "trash" or "outbox"))
+        && !UnsuitableFor("sent", folder, ForOtherThanSent(account), folders)
         && !folders.Any(f => f is { Role: "sent", Guessed: false } && f.Path != path);
+
+    /// <summary>What the user confirmed for other purposes. The server may not mark these folders.</summary>
+    public static IReadOnlyList<string> ForOtherThanSent(Account account) =>
+        [.. new[] { account.DraftsFolder, account.JunkFolder, account.TrashFolder }.OfType<string>()];
+
+    /// <summary>
+    /// The inbox, a folder chosen for something else, one that the server or its name says is (also) for something
+    /// else, or a folder inside such a folder. Folders inside the inbox are fine: some servers keep all folders there.
+    /// </summary>
+    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken, IReadOnlyList<FolderInfo> all) =>
+        folder.Role == "inbox" || taken.Contains(folder.Path) || folder.MayBe.Any(r => r != role)
+        || all.Any(a => a != folder && folder.Path.StartsWith(a.Path + a.Separator, StringComparison.OrdinalIgnoreCase)
+            && (taken.Contains(a.Path) || a.MayBe.Any(r => r is not ("inbox" or "archive"))));
 
     private static string? RoleFromServer(IMailFolder folder) =>
         folder.FullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase)

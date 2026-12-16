@@ -792,7 +792,7 @@ public sealed class OrganizeTests : IAsyncDisposable
     [InlineData("Taken", null, false, true)]
     [InlineData("Free", null, false, false)]
     public void Trash_cannot_be_a_folder_with_another_purpose(string path, string? role, bool guessed, bool unsuitable) =>
-        Assert.Equal(unsuitable, AccountCommands.UnsuitableFor("trash", new MailMcp.Mail.FolderInfo(path, role, guessed, true, '/', role is null ? [] : [role]), ["Taken"], []));
+        Assert.Equal(unsuitable, MailMcp.Mail.Folders.UnsuitableFor("trash", new MailMcp.Mail.FolderInfo(path, role, guessed, true, '/', role is null ? [] : [role]), ["Taken"], []));
 
     [Fact]
     public void Trash_cannot_be_inside_a_special_folder_but_may_be_inside_the_inbox()
@@ -804,8 +804,8 @@ public sealed class OrganizeTests : IAsyncDisposable
             new("Mine", null, false, true, '.', []), new("Mine.Bin", null, false, true, '.', []),
         ];
         Assert.Equal([false, true, false, false], new[] { "INBOX.Bin", "Sent.Bin", "Mine", "Mine.Bin" }
-            .Select(p => AccountCommands.UnsuitableFor("trash", all.First(f => f.Path == p), ["Mine.Other"], all)));
-        Assert.True(AccountCommands.UnsuitableFor("trash", all.First(f => f.Path == "Mine.Bin"), ["Mine"], all));
+            .Select(p => MailMcp.Mail.Folders.UnsuitableFor("trash", all.First(f => f.Path == p), ["Mine.Other"], all)));
+        Assert.True(MailMcp.Mail.Folders.UnsuitableFor("trash", all.First(f => f.Path == "Mine.Bin"), ["Mine"], all));
     }
 
     [Fact]

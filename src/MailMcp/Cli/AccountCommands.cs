@@ -130,7 +130,7 @@ internal sealed class AccountCommands(IVault vault)
         if (capability == Capability.Send && changed is not null)
         {
             // Only what was asked about now. The other folders keep what the user confirmed earlier.
-            changed = await WithValidityAsync(changed, ct, changed.SentFolder is { } sent ? [sent] : []);
+            changed = await WithValidityAsync(changed, ct, changed is { SentFolder: { } sent, Outgoing.SaveCopy: true } ? [sent] : []);
         }
 
         if (changed is null)
@@ -426,7 +426,7 @@ internal sealed class AccountCommands(IVault vault)
             return named.Path;
         }
 
-        usable.RemoveAll(f => UnsuitableFor(role, f, taken, folders));
+        usable.RemoveAll(f => Folders.UnsuitableFor(role, f, taken, folders));
         var suggestion = usable.FirstOrDefault(f => f.Path == earlier)?.Path ?? usable.FirstOrDefault(f => f.Role == role)?.Path ?? (required ? null : "-");
         var answer = Ask(what + (required ? "" : ", or - if there is none"), suggestion,
             v => usable.Any(f => f.Path == v) || (v == "-" && !required) ? null : "That folder does not exist or has another purpose. Choose one of: " + string.Join(", ", usable.Select(f => f.Path)));
@@ -435,16 +435,7 @@ internal sealed class AccountCommands(IVault vault)
 
     /// <summary>The folder the server names for this purpose, unless it is also for something else.</summary>
     internal static FolderInfo? NamedByServer(IReadOnlyList<FolderInfo> folders, string role, IReadOnlyList<string> taken) =>
-        folders.FirstOrDefault(f => f.CanOpen && Printable(f.Path) == f.Path && f.Role == role && !f.Guessed && !UnsuitableFor(role, f, taken, folders));
-
-    /// <summary>
-    /// The inbox, a folder chosen for something else, one that the server or its name says is (also) for something
-    /// else, or a folder inside such a folder. Folders inside the inbox are fine: some servers keep all folders there.
-    /// </summary>
-    internal static bool UnsuitableFor(string role, FolderInfo folder, IReadOnlyList<string> taken, IReadOnlyList<FolderInfo> all) =>
-        folder.Role == "inbox" || taken.Contains(folder.Path) || folder.MayBe.Any(r => r != role)
-        || all.Any(a => a != folder && folder.Path.StartsWith(a.Path + a.Separator, StringComparison.OrdinalIgnoreCase)
-            && (taken.Contains(a.Path) || a.MayBe.Any(r => r is not ("inbox" or "archive"))));
+        folders.FirstOrDefault(f => f.CanOpen && Printable(f.Path) == f.Path && f.Role == role && !f.Guessed && !Folders.UnsuitableFor(role, f, taken, folders));
 
     private static async Task<Account?> AskSendingAsync(Account account, CancellationToken ct)
     {
@@ -495,15 +486,17 @@ internal sealed class AccountCommands(IVault vault)
         Console.WriteLine();
         Console.WriteLine("Some mail hosts put a copy of each sent email in Sent by themselves. Most do not.");
         var save = YesNo("Should this program put a copy in Sent?", "y");
-        if (await WithValidityAsync(account, ct, account.SentFolder is { } confirmed ? [confirmed] : []) is not { FolderValidity: { } marks })
-        {
-            return null;
-        }
-
-        var sent = KnownSent(account, folders, marks);
+        var sent = account.SentFolder;
         if (save)
         {
-            sent ??= AskSpecialFolder(folders, "sent", "Folder for sent mail", null, required: true, [.. account.ConfirmedFolders()]);
+            if (await WithValidityAsync(account, ct, sent is null ? [] : [sent]) is not { FolderValidity: { } marks })
+            {
+                return null;
+            }
+
+            // The earlier folder is offered again, so that one the mail host has made anew can be confirmed.
+            sent = KnownSent(account, folders, marks)
+                ?? AskSpecialFolder(folders, "sent", "Folder for sent mail", sent, required: true, Folders.ForOtherThanSent(account));
             Console.WriteLine($"Copies are saved in: {Printable(sent!)}");
         }
 
@@ -512,7 +505,7 @@ internal sealed class AccountCommands(IVault vault)
         Console.WriteLine(before == 0 ? "Nobody can be written to yet. Start with your own address, to try it." : $"{before} recipients are allowed already.");
         var added = NewRecipients(none => Ask("Allow a recipient: an address, or a whole domain as @example.com, or - when you are done",
             none && before == 0 ? account.Address : "-", v => v == "-" ? null : RecipientProblem(v)));
-        return account with { Outgoing = server with { SaveCopy = save }, SentFolder = sent ?? account.SentFolder, AllowedRecipients = added };
+        return account with { Outgoing = server with { SaveCopy = save }, SentFolder = sent, AllowedRecipients = added };
     }
 
     /// <summary>Only the new ones. One that was removed in another window meanwhile must not come back.</summary>
@@ -533,7 +526,7 @@ internal sealed class AccountCommands(IVault vault)
 
     /// <summary>The folder for sent mail that was confirmed earlier. Null when it must be asked about again, as when a new folder has the old name.</summary>
     internal static string? KnownSent(Account account, IReadOnlyList<FolderInfo> folders, FolderMarks now) =>
-        account.SentFolder is { } known && Folders.IsUsableForSent(folders, known)
+        account.SentFolder is { } known && Folders.IsUsableForSent(account, folders, known)
         && now.TryGetValue(known, out var mark) && account.FolderValidity is { } confirmed && confirmed.TryGetValue(known, out var old) && old == mark
             ? known : null;
 

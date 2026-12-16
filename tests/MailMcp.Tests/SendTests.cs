@@ -135,7 +135,7 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Equal(["\\Seen"], Sent[0].Flags);
 
         var question = Assert.Single(_asked);
-        Assert.Contains("To: kari@example.com\nCc: per@example.org (named \"Per Li\")\nFrom: work@example.com (named \"Rune Ø\")\nSubject: Blåbær\nAttachments: none\n", question.Message);
+        Assert.Contains("To: kari@example.com\nCc: per@example.org (named \"Per Li\")\nFrom: work@example.com (named \"Rune Ø\")\nAccount: work\nSubject: Blåbær\nAttachments: none\n", question.Message);
         Assert.EndsWith("> Hei Kari,\n> \n> blåbær\n> .\n> slutt", question.Message);
         Assert.Equal(["decision"], question.RequestedSchema!.Required!);
         var choice = Assert.IsType<ElicitRequestParams.UntitledSingleSelectEnumSchema>(question.RequestedSchema.Properties["decision"]);
@@ -515,7 +515,7 @@ public sealed class SendTests : IAsyncDisposable
         var sender = NewSender(session);
         var ct = TestContext.Current.CancellationToken;
         var first = (await sender.AskAsync(id, ct)).Question!.Key;
-        _clock.Ahead = TimeSpan.FromMinutes(6);
+        _clock.Ahead = TimeSpan.FromHours(20);
         var second = (await sender.AskAsync(id, ct)).Question!.Key;
         await sender.AskAsync(other, ct);
 
@@ -846,11 +846,42 @@ public sealed class SendTests : IAsyncDisposable
     public async Task An_address_that_not_every_server_takes_is_explained()
     {
         await using var session = await StartAsync(Account() with { Address = "bjørn@example.com" });
-        Assert.Equal("sender_refused", Text(await SendAsync(session, await DraftAsync(session)), "reason"));
-        Assert.Empty(_smtp.Commands);
+        Assert.Equal("sender_refused", await session.ErrorAsync("mail_send_draft", new { draftId = await DraftAsync(session) }));
+        Assert.Empty(_asked);
+    }
+
+    [Fact]
+    public async Task Another_way_of_signing_in_is_tried_when_the_server_does_not_take_the_first()
+    {
+        _smtp.RefuseMethod = "PLAIN";
+        await using var session = await StartAsync();
+        Assert.Equal("accepted", Text(await SendAsync(session, await DraftAsync(session)), "outcome"));
+        Assert.Equal(2, _smtp.Commands.Count(c => c == "AUTH"));
+    }
+
+    [Fact]
+    public async Task A_way_of_signing_in_that_is_refused_is_not_a_wrong_password()
+    {
+        _smtp.RefuseMethod = "AUTH";
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        Assert.Equal("auth_required", Text(await SendAsync(session, id), "reason"));
+        _smtp.RefuseMethod = null;
+        Assert.Equal("accepted", Text(await SendAsync(session, id), "outcome"));
     }
 
     // Outcome and repeating
+
+    [Fact]
+    public async Task Another_drafts_folder_does_not_hide_that_the_email_was_sent()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        await SendAsync(session, id);
+        session.Vault.Update(all => [all[0] with { DraftsFolder = "Other" }]);
+        Assert.Equal("accepted", Text(await SendAsync(session, id), "outcome"));
+        Assert.Single(_smtp.Accepted);
+    }
 
     [Fact]
     public async Task The_list_of_drafts_cannot_point_at_other_mail()
@@ -1398,7 +1429,15 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Null(AccountCommands.KnownSent(account, [Folder("Sent", "sent")], []));
         Assert.Null(AccountCommands.KnownSent(account with { FolderValidity = null }, [Folder("Sent", "sent")], new() { ["Sent"] = 1000 }));
         Assert.Null(AccountCommands.KnownSent(account, [Folder("Sent", "archive")], new() { ["Sent"] = 1000 }));
-        Assert.False(Folders.IsUsableForSent([Folder("Trash", "trash"), Folder("Trash/Sent", "sent")], "Trash/Sent"));
+        Assert.False(Folders.IsUsableForSent(account, [Folder("Trash", "trash"), Folder("Trash/Sent", "sent")], "Trash/Sent"));
+
+        // The user chose this folder as Trash, and the server does not say so.
+        Assert.True(Folders.IsUsableForSent(account, [Folder("Work"), Folder("Work/Sent", "sent")], "Work/Sent"));
+        Assert.False(Folders.IsUsableForSent(account with { TrashFolder = "Work" }, [Folder("Work"), Folder("Work/Sent", "sent")], "Work/Sent"));
+
+        // And it can be confirmed: the server names it, and the earlier choice does not stand in the way.
+        FolderInfo named = new("Sent", "sent", false, true, '/', ["sent"]);
+        Assert.Equal("Sent", AccountCommands.AskSpecialFolder([named], "sent", "", "Sent", true, Folders.ForOtherThanSent(account)));
     }
 
     [Fact]

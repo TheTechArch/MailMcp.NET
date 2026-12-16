@@ -34,6 +34,9 @@ public sealed class FakeSmtpServer : IAsyncDisposable
     /// <summary>Takes the message and drops the connection without an answer.</summary>
     public bool LoseAnswer { get; set; }
 
+    /// <summary>Answers this way of signing in, such as PLAIN, with 534 for too weak.</summary>
+    public string? RefuseMethod { get; set; }
+
     /// <summary>Drops the connection after the first line of the message.</summary>
     public bool DropDuringData { get; set; }
 
@@ -137,6 +140,16 @@ public sealed class FakeSmtpServer : IAsyncDisposable
                     var all = new[] { "fake", "AUTH PLAIN LOGIN" }.Concat(Capabilities.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(c => c.Replace('_', ' '))).ToList();
                     await Send(string.Join("\r\n", all.Select((c, i) => $"250{(i == all.Count - 1 ? ' ' : '-')}{c}")));
                     break;
+                case "AUTH" when RefuseMethod is { } refused && line.Contains(refused, StringComparison.Ordinal):
+                    await Send("534 server-text-marker");
+                    break;
+                case "AUTH" when line == "AUTH LOGIN":
+                    await Send("334 VXNlcm5hbWU6");
+                    var name = await ReadLine();
+                    await Send("334 UGFzc3dvcmQ6");
+                    var secret = await ReadLine();
+                    await Send(Decode(name) == User && Decode(secret) == Password ? "235 ok" : "535 server-text-marker");
+                    break;
                 case "AUTH":
                     var given = line.Split(' ') is [_, "PLAIN", var initial] ? initial : null;
                     if (given is null)
@@ -207,6 +220,8 @@ public sealed class FakeSmtpServer : IAsyncDisposable
             }
         }
     }
+
+    private static string Decode(byte[]? line) => Encoding.UTF8.GetString(Convert.FromBase64String(Encoding.ASCII.GetString(line!).Trim()));
 
     private static string Address(string line) => line[(line.IndexOf('<') + 1)..line.IndexOf('>')];
 
