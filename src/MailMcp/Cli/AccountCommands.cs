@@ -141,6 +141,18 @@ internal sealed class AccountCommands(IVault vault)
         vault.Update(accounts => accounts.Any(a => a.Tag == account.Tag)
             ? CheckedTogether([.. accounts.Select(a => a.Tag == account.Tag ? Merge(a, changed, capability) : a)], account.Tag, capability)
             : throw NoSuchAccount());
+        if (capability == Capability.Send && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                SendLog.ForCurrentUser().SignInWorks(account.Tag);
+            }
+            catch (MailError e)
+            {
+                Console.WriteLine(e.NextStep);
+            }
+        }
+
         Console.WriteLine();
         Console.WriteLine($"'{alias}' now allows {what}. Start a new session in your AI client to use it.");
         Console.WriteLine($"To take it back: mailmcp account deny {alias} {what}");
@@ -455,8 +467,11 @@ internal sealed class AccountCommands(IVault vault)
                 v => int.TryParse(v, out var p) && p is > 0 and < 65536 ? null : "Use a number from 1 to 65535."));
             var tls = port == 465 ? TlsMode.Implicit
                 : Ask("Encryption: tls or starttls", "starttls", v => v is "tls" or "starttls" ? null : "Type tls or starttls.") == "tls" ? TlsMode.Implicit : TlsMode.StartTls;
-            var same = YesNo("Does it use the same user name and password as reading email?", "y");
-            server = new OutgoingServer(host, port, tls, same ? null : Ask("User name", account.Outgoing?.UserName ?? account.UserName, _ => null), same ? null : AskPassword(), SaveCopy: true);
+            var same = YesNo($"Sign in to {host} with the same user name and password as for reading email?", SuggestSamePassword(account, host, port));
+            var user = same ? null : Ask("User name", account.Outgoing?.UserName ?? account.UserName, _ => null);
+            var saved = account.Outgoing is { Password: not null } old && IsSameServer(old, host, port) && old.UserName == user ? old.Password : null;
+            var password = same ? null : saved is not null && YesNo("Use the saved password for it?", "y") ? saved : AskPassword();
+            server = new OutgoingServer(host, port, tls, user, password, SaveCopy: true);
 
             Console.WriteLine();
             if (await CheckOutgoingAsync(account with { Outgoing = server }, ct))
@@ -480,7 +495,7 @@ internal sealed class AccountCommands(IVault vault)
         Console.WriteLine();
         Console.WriteLine("Some mail hosts put a copy of each sent email in Sent by themselves. Most do not.");
         var save = YesNo("Should this program put a copy in Sent?", "y");
-        var sent = account.SentFolder is { } known && folders.Any(f => f.Path == known && f.CanOpen) ? known : null;
+        var sent = account.SentFolder is { } known && Folders.IsUsableForSent(folders, known) ? known : null;
         if (save)
         {
             sent ??= AskSpecialFolder(folders, "sent", "Folder for sent mail", null, required: true, [.. account.ConfirmedFolders()]);
@@ -488,25 +503,35 @@ internal sealed class AccountCommands(IVault vault)
         }
 
         Console.WriteLine();
-        var allowed = new RecipientList(account.AllowedRecipients ?? []);
-        Console.WriteLine(allowed.Count == 0 ? "Nobody can be written to yet. Start with your own address, to try it." : $"{allowed.Count} recipients are allowed already.");
-        while (true)
-        {
-            var entry = Ask("Allow a recipient: an address, or a whole domain as @example.com, or - when you are done", allowed.Count == 0 ? account.Address : "-",
-                v => v == "-" ? null : RecipientProblem(v));
-            if (entry == "-")
-            {
-                break;
-            }
+        var before = account.AllowedRecipients?.Count ?? 0;
+        Console.WriteLine(before == 0 ? "Nobody can be written to yet. Start with your own address, to try it." : $"{before} recipients are allowed already.");
+        var added = NewRecipients(none => Ask("Allow a recipient: an address, or a whole domain as @example.com, or - when you are done",
+            none && before == 0 ? account.Address : "-", v => v == "-" ? null : RecipientProblem(v)));
+        return account with { Outgoing = server with { SaveCopy = save }, SentFolder = sent ?? account.SentFolder, AllowedRecipients = added };
+    }
 
-            if (ConfirmedDomain(entry) && !allowed.Contains(entry, StringComparer.OrdinalIgnoreCase))
+    /// <summary>Only the new ones. One that was removed in another window meanwhile must not come back.</summary>
+    /// <param name="ask">Gets whether nothing has been added yet.</param>
+    internal static RecipientList NewRecipients(Func<bool, string> ask)
+    {
+        var added = new RecipientList();
+        while (ask(added.Count == 0) is var entry && entry != "-")
+        {
+            if (ConfirmedDomain(entry))
             {
-                allowed.Add(entry.ToLowerInvariant());
+                added.Add(entry.ToLowerInvariant());
             }
         }
 
-        return account with { Outgoing = server with { SaveCopy = save }, SentFolder = sent ?? account.SentFolder, AllowedRecipients = allowed };
+        return added;
     }
+
+    private static bool IsSameServer(OutgoingServer saved, string host, int port) => saved.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && saved.Port == port;
+
+    /// <summary>Null: no suggestion. Pressing Enter must not send the password for reading email to a server that has not had it before.</summary>
+    internal static string? SuggestSamePassword(Account account, string host, int port) =>
+        account.Outgoing is { } saved && IsSameServer(saved, host, port) ? (saved.UserName is null ? "y" : "n")
+        : host.Equals(account.Host, StringComparison.OrdinalIgnoreCase) ? "y" : null;
 
     private static async Task<bool> CheckOutgoingAsync(Account account, CancellationToken ct)
     {
@@ -590,14 +615,22 @@ internal sealed class AccountCommands(IVault vault)
     public int RemoveRecipient(string alias, string entry)
     {
         var found = false;
+        var left = new RecipientList();
         ChangeRecipients(alias, list =>
         {
             found = list.Contains(entry, StringComparer.OrdinalIgnoreCase);
-            return [.. list.Where(e => !e.Equals(entry, StringComparison.OrdinalIgnoreCase))];
+            return left = [.. list.Where(e => !e.Equals(entry, StringComparison.OrdinalIgnoreCase))];
         });
-        Console.WriteLine(found ? $"'{alias}' may no longer send to {entry}." : $"{entry} was not on the list. See: mailmcp recipients list {alias}");
+        Console.WriteLine(found ? RemovedText(alias, entry, left) : $"{entry} was not on the list. See: mailmcp recipients list {alias}");
         return found ? 0 : 1;
     }
+
+    internal static string RemovedText(string alias, string entry, RecipientList left) =>
+        entry.StartsWith('@') && left.Where(e => e.EndsWith(entry, StringComparison.OrdinalIgnoreCase)).ToList() is { Count: > 0 } single
+            ? $"'{alias}' may no longer send to everyone at {entry[1..]}, but still to: {string.Join(", ", single)}"
+        : !entry.StartsWith('@') && left.Allows(entry)
+            ? $"{entry} was removed from the list, but '{alias}' may STILL send to it, because the whole domain is allowed. To stop that: mailmcp recipients remove {alias} {entry[entry.LastIndexOf('@')..]}"
+        : $"'{alias}' may no longer send to {entry}.";
 
     private void ChangeRecipients(string alias, Func<RecipientList, RecipientList> change) => vault.Update(accounts => accounts.Any(a => a.Alias == alias)
         ? [.. accounts.Select(a => a.Alias == alias ? a with { AllowedRecipients = change(a.AllowedRecipients ?? []) } : a)]
@@ -619,7 +652,7 @@ internal sealed class AccountCommands(IVault vault)
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public static int ResetSends(SendLog log)
+    public static int ResetSends(SendLog log, Journal journal)
     {
         RequireTerminal();
         Console.WriteLine("This starts a new list of sent emails. Drafts made until now can then only be sent in your mail program, because they may have been sent already.");
@@ -628,7 +661,7 @@ internal sealed class AccountCommands(IVault vault)
             return 1;
         }
 
-        log.Reset();
+        log.Reset(journal.All());
         Console.WriteLine("Done.");
         return 0;
     }

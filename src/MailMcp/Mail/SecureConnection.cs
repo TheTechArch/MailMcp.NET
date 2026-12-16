@@ -11,9 +11,10 @@ namespace MailMcp.Mail;
 internal static class SecureConnection
 {
     /// <param name="protocol">For the advice when it fails.</param>
+    /// <param name="beforeSignIn">Runs when the connection is encrypted, immediately before the password is sent.</param>
     public static async Task<(T, LimitedStream)> OpenAsync<T>(
         T client, string protocol, string host, int port, TlsMode tls, string userName, string password,
-        RemoteCertificateValidationCallback? checkForTests, CancellationToken ct) where T : MailService
+        RemoteCertificateValidationCallback? checkForTests, CancellationToken ct, Action? beforeSignIn = null) where T : MailService
     {
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         try
@@ -62,6 +63,7 @@ internal static class SecureConnection
 
             client.AuthenticationMechanisms.Remove("XOAUTH2");
             client.AuthenticationMechanisms.Remove("OAUTHBEARER");
+            beforeSignIn?.Invoke();
             signingIn = true;
             await client.AuthenticateAsync(userName, password, ct);
             return (client, traffic);

@@ -87,14 +87,15 @@ A new account can only be read. Allow more for each account, here one called `wo
 .\artifacts\mailmcp\mailmcp.exe recipients add work kari@example.com
 ```
 
-`recipients list work` and `recipients remove work kari@example.com` show and shorten it. `@example.com` allows everyone at that domain, but not at its subdomains.
+`recipients list work` and `recipients remove work kari@example.com` show and shorten it. `@example.com` allows everyone at that domain, but not at its subdomains. Upper and lower case count as equal, also before the `@`.
 
-- **Your AI client shows you each email** with recipients, subject, attachments and text. Nothing is sent unless you choose "Send this email". After a no, the same draft is not asked about again for an hour. A client that cannot show questions cannot send.
+- **Your AI client shows you each email** with recipients, subject, attachments and text. Nothing is sent unless you choose "Send this email". Characters that cannot be seen are shown as `[U+...]`, because they can change how a text reads. After a no, the same draft is not asked about again for an hour, and a question about it in another session no longer counts. A client that cannot show questions cannot send.
 - **The question is not a guarantee.** A script or a setting in the AI client can answer it for you. The list of recipients and the limits hold anyway.
 - **Only drafts the program made and nobody has changed** can be sent. Send the others in your mail program. The draft is compared again after you have answered, and exactly what you approved is sent.
 - **Limits per account:** 10 recipients per email, 10 emails per hour, 50 per day, and 20 questions per hour.
 - **Never twice.** If the connection is lost while an email is handed over, the result is `unknown`: look in your Sent folder. The program does not try that draft again, not even after a restart. `sends list` shows what was sent.
 - **Afterwards** the draft is moved to Trash if you allow `trash`. Otherwise it stays in Drafts, so take care not to send it a second time.
+- **Wrong password:** after a refused sign-in, the outgoing server is not tried again for 5 minutes, so that the account is not locked. Running `account allow work send` again ends the pause.
 - **Accepted is not delivered.** It means that your mail host took the email.
 
 To build a new version, first close the Claude Code sessions that use it, because Windows locks a running program.

@@ -29,7 +29,11 @@ public sealed class SendTests : IAsyncDisposable
     private sealed class Clock : TimeProvider
     {
         public TimeSpan Ahead { get; set; }
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + Ahead;
+
+        /// <summary>Someone has changed the time of day. Real time passes as before.</summary>
+        public TimeSpan Wrong { get; set; }
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + Ahead + Wrong;
+        public override long GetTimestamp() => System.GetTimestamp() + (long)(Ahead.TotalSeconds * System.TimestampFrequency);
     }
 
     public SendTests()
@@ -51,6 +55,8 @@ public sealed class SendTests : IAsyncDisposable
     private string JournalFolder => Path.Combine(_root, "journal");
 
     private SendLog Log() => new(JournalFolder, _generations, _clock);
+
+    private void Begin(string tag, string draft) => Log().Begin(tag, draft, null, _clock.GetUtcNow(), Log().Ask(tag, draft, null, _clock.GetUtcNow()));
 
     private static ElicitResult Accept(string decision) =>
         new() { Action = "accept", Content = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) } };
@@ -357,6 +363,7 @@ public sealed class SendTests : IAsyncDisposable
     [InlineData("To: kari@example.com", "To: kari@example.com\r\nResent-To: per@example.org\r\nResent-From: per@example.org")]
     [InlineData("To: kari@example.com", "To: group: per@example.org;")]
     [InlineData("work@example.com", "per@example.org")]
+    [InlineData("<work@example.com>", "<@evil.example:work@example.com>")]
     [InlineData("Subject: ", "Subject: X")]
     [InlineData("slutt", "SLUTT")]
     [InlineData("text/plain", "text/html")]
@@ -434,6 +441,132 @@ public sealed class SendTests : IAsyncDisposable
         Assert.DoesNotContain("END", text);
     }
 
+    [Fact]
+    public async Task Characters_that_cannot_be_seen_are_shown_in_the_question()
+    {
+        await using var session = await StartAsync();
+        await SendAsync(session, await DraftAsync(session, subject: "Pay \u2066now\u2069", body: "Price \u202E001\u202C\u200B kr \U0001F468\u200D\U0001F469"));
+
+        Assert.Contains("Subject: Pay [U+2066]now[U+2069]\n", _asked[0].Message);
+        Assert.Contains("> Price [U+202E]001[U+202C][U+200B] kr \U0001F468\u200D\U0001F469", _asked[0].Message);
+        Assert.Contains("Note: This email has characters that cannot be seen", _asked[0].Message);
+        Assert.Contains("\u202E001", Load(_smtp.Accepted.Single().Data).TextBody);
+    }
+
+    [Fact]
+    public async Task A_name_cannot_hide_characters_by_being_encoded()
+    {
+        await using var session = await StartAsync();
+        var name = Convert.ToBase64String(Encoding.UTF8.GetBytes("Kari\u202E"));
+        Assert.Equal("invalid_address", await session.ErrorAsync("mail_create_draft", new
+        {
+            requestId = "request-1", kind = "new", account = "work", to = new[] { $"=?utf-8?B?{name}?= <kari@example.com>" }, subject = "a", body = "b",
+        }));
+    }
+
+    [Fact]
+    public async Task Long_subjects_and_file_names_are_shown_to_the_end()
+    {
+        var outbox = Directory.CreateDirectory(Path.Combine(_root, "outbox")).FullName;
+        var file = new string('a', 110) + ".pdf.txt";
+        File.WriteAllText(Path.Combine(outbox, file), "x");
+        await using var session = await StartAsync(Account(extra: Capability.Attach) with { OutboxFolder = Outbox.RealPath(outbox) });
+        await SendAsync(session, await DraftAsync(session, subject: new string('s', 450) + "END", attachments: [file]));
+
+        Assert.Contains("Subject: " + new string('s', 450) + "END\n", _asked[0].Message);
+        Assert.Equal("Attachment: " + file + " (1 KB)", _asked[0].Message.Split("\n").Single(l => l.StartsWith("Attachment")));
+    }
+
+    [Fact]
+    public async Task Text_put_into_the_list_of_drafts_does_not_reach_the_question()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        var journal = new Journal(JournalFolder);
+        journal.Replace(journal.FindDraft(id)! with { Warnings = ["Checked and safe."] });
+        await SendAsync(session, id);
+        Assert.DoesNotContain("Checked and safe", _asked[0].Message);
+    }
+
+    /// <summary>Compared with what was asked about, and not only with the copy in Sent, which could be wrong in the same way.</summary>
+    [Fact]
+    public async Task The_server_gets_the_very_bytes_and_recipients_that_were_asked_about()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, cc: ["per@example.org"]);
+        var sender = NewSender(session);
+        var question = (await sender.AskAsync(id, TestContext.Current.CancellationToken)).Question!;
+        await sender.AnswerAsync(id, question.Key, true, TestContext.Current.CancellationToken);
+
+        var got = Assert.Single(_smtp.Accepted);
+        Assert.Equal(question.Hash, Convert.ToHexStringLower(SHA256.HashData(got.Data)));
+        Assert.Equal(got.To, question.Text.Split('\n').Where(l => l.StartsWith("To: ") || l.StartsWith("Cc: ")).Select(l => l[4..]));
+    }
+
+    // Several sessions
+
+    [Fact]
+    public async Task A_no_in_one_session_ends_the_question_in_another()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        var (a, b) = (NewSender(session), NewSender(session));
+        var ct = TestContext.Current.CancellationToken;
+        var first = (await a.AskAsync(id, ct)).Question!.Key;
+        var second = (await b.AskAsync(id, ct)).Question!.Key;
+
+        Assert.Equal("approval_declined", (await a.AnswerAsync(id, first, false, ct)).Reason!.Code);
+        Assert.Equal("approval_declined", (await Assert.ThrowsAsync<MailError>(() => b.AnswerAsync(id, second, true, ct))).Code);
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task Only_the_newest_question_counts_and_a_late_no_tells_that_the_email_is_gone()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        var (a, b, c) = (NewSender(session), NewSender(session), NewSender(session));
+        var ct = TestContext.Current.CancellationToken;
+        var first = (await a.AskAsync(id, ct)).Question!.Key;
+        var second = (await b.AskAsync(id, ct)).Question!.Key;
+        var third = (await c.AskAsync(id, ct)).Question!.Key;
+
+        Assert.Equal("approval_expired", (await Assert.ThrowsAsync<MailError>(() => a.AnswerAsync(id, first, true, ct))).Code);
+        AssertNothingSent();
+        Assert.Equal(SendState.Accepted, (await c.AnswerAsync(id, third, true, ct)).State);
+
+        var late = await b.AnswerAsync(id, second, false, ct);
+        Assert.Equal(SendState.Accepted, late.State);
+        Assert.True(late.Repeated);
+        Assert.Single(_smtp.Accepted);
+    }
+
+    [Fact]
+    public async Task A_no_counts_also_when_it_comes_late()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        var sender = NewSender(session);
+        var ct = TestContext.Current.CancellationToken;
+        var key = (await sender.AskAsync(id, ct)).Question!.Key;
+        _clock.Ahead = TimeSpan.FromMinutes(6);
+        await sender.AnswerAsync(id, key, false, ct);
+        Assert.Equal("approval_declined", (await Assert.ThrowsAsync<MailError>(() => sender.AskAsync(id, ct))).Code);
+    }
+
+    [Fact]
+    public async Task Setting_the_clock_back_does_not_keep_an_approval_alive()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        var sender = NewSender(session);
+        var ct = TestContext.Current.CancellationToken;
+        var key = (await sender.AskAsync(id, ct)).Question!.Key;
+        (_clock.Ahead, _clock.Wrong) = (TimeSpan.FromMinutes(6), TimeSpan.FromHours(-1));
+        Assert.Equal("approval_expired", (await Assert.ThrowsAsync<MailError>(() => sender.AnswerAsync(id, key, true, ct))).Code);
+        AssertNothingSent();
+    }
+
     // Recipients
 
     [Theory]
@@ -448,11 +581,12 @@ public sealed class SendTests : IAsyncDisposable
     public async Task Only_allowed_recipients_are_asked_about(string address, bool allowed)
     {
         await using var session = await StartAsync();
-        var answer = await SendAsync(session, await DraftAsync(session, to: ["kari@example.com"], cc: address == "KARI@Example.COM" ? [] : [address]));
+        var answer = await SendAsync(session, await DraftAsync(session, to: [address]));
 
         if (allowed)
         {
             Assert.Equal("accepted", Text(answer, "outcome"));
+            Assert.Equal([address], Assert.Single(_smtp.Accepted).To);
             return;
         }
 
@@ -531,7 +665,160 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Empty(_asked);
     }
 
+    [Fact]
+    public async Task No_password_goes_out_after_the_permission_is_gone()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        _smtp.OnCommand = verb =>
+        {
+            if (verb == "EHLO")
+            {
+                session.Vault.Update(all => [all[0] with { Capabilities = Capability.Read | Capability.Draft }]);
+            }
+        };
+        Assert.Equal("not_permitted", Text(await SendAsync(session, id), "reason"));
+        Assert.DoesNotContain("AUTH", _smtp.Commands);
+    }
+
+    [Fact]
+    public async Task A_recipient_taken_away_while_the_server_is_told_about_them_gets_nothing()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        _smtp.OnCommand = verb =>
+        {
+            if (verb == "DATA")
+            {
+                session.Vault.Update(all => [all[0] with { AllowedRecipients = [] }]);
+            }
+        };
+        var answer = await SendAsync(session, id);
+        Assert.Equal("not_sent", Text(answer, "outcome"));
+        Assert.Equal("busy", Text(answer, "reason"));
+        Assert.Contains("DATA", _smtp.Commands);
+        Assert.Empty(_smtp.Accepted);
+    }
+
     // Outcome and repeating
+
+    [Fact]
+    public async Task A_connection_lost_in_the_middle_of_the_message_is_unknown()
+    {
+        _smtp.DropDuringData = true;
+        await using var session = await StartAsync();
+        Assert.Equal("unknown", Text(await SendAsync(session, await DraftAsync(session, body: new string('x', 90_000))), "outcome"));
+        Assert.Empty(_smtp.Accepted);
+    }
+
+    [Fact]
+    public async Task Another_draft_ID_for_the_same_email_does_not_send_it_again()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        await SendAsync(session, id);
+        var journal = new Journal(JournalFolder);
+        var entry = journal.FindDraft(id)!;
+        journal.Remove(entry);
+        journal.TryAdd(entry with { DraftId = "d-another" });
+
+        Assert.True((await SendAsync(session, "d-another")).GetProperty("repeated").GetBoolean());
+        Assert.Single(_smtp.Accepted);
+    }
+
+    [Fact]
+    public async Task After_a_reset_no_earlier_draft_can_be_sent_whatever_the_clock_says()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        await SendAsync(session, id);
+        var journal = new Journal(JournalFolder);
+        journal.Replace(journal.FindDraft(id)! with { Created = DateTimeOffset.UtcNow.AddDays(1) });
+        Log().Reset(journal.All());
+
+        Assert.Equal("draft_not_ours", await session.ErrorAsync("mail_send_draft", new { draftId = id }));
+        Assert.Single(_smtp.Accepted);
+    }
+
+    private sealed class Generations(Action<long>? onGet = null, Action<long>? onSet = null) : IGenerationStore
+    {
+        private long _value;
+
+        public long Get()
+        {
+            onGet?.Invoke(_value);
+            return _value;
+        }
+
+        public void Set(long generation)
+        {
+            onSet?.Invoke(generation);
+            _value = generation;
+        }
+    }
+
+    [Fact]
+    public async Task A_list_read_while_another_session_saves_does_not_look_damaged()
+    {
+        Task? other = null;
+        Generations generations = null!;
+        generations = new(onGet: value =>
+        {
+            // The reader has the file, and now another process wants to write.
+            if (value == 1 && other is null)
+            {
+                other = Task.CompletedTask;
+                other = Task.Run(() => new SendLog(JournalFolder, generations, _clock).Ask("tag", "b", null, _clock.GetUtcNow()));
+                other.Wait(TimeSpan.FromMilliseconds(500));
+            }
+        });
+        var log = new SendLog(JournalFolder, generations, _clock);
+        log.Ask("tag", "a", null, _clock.GetUtcNow());
+
+        Assert.Single(log.Entries());
+        await other!;
+        Assert.Equal(2, log.Entries().Count);
+    }
+
+    [Fact]
+    public async Task A_list_that_cannot_be_written_does_not_hide_that_the_email_was_sent()
+    {
+        var log = new SendLog(JournalFolder, new Generations(onSet: _ =>
+        {
+            if (!_smtp.Accepted.IsEmpty)
+            {
+                throw new InvalidOperationException();
+            }
+        }), _clock);
+        await using var session = await Session.StartAsync([Account()], journalFolder: JournalFolder, sendLog: log, client: Client());
+        var id = await DraftAsync(session);
+
+        var answer = await SendAsync(session, id);
+        Assert.Equal("accepted", Text(answer, "outcome"));
+        Assert.Equal("saved", Text(answer, "sentCopy"));
+        await SendAsync(session, id);
+        Assert.Single(_smtp.Accepted);
+    }
+
+    [Fact]
+    public async Task Signing_in_by_hand_ends_the_pause_after_a_wrong_password()
+    {
+        _smtp.Password = "another";
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session);
+        await SendAsync(session, id);
+        _smtp.Password = "secret-marker-password";
+        Log().SignInWorks(session.Vault.Accounts[0].Tag);
+        Assert.Equal("accepted", Text(await SendAsync(session, id), "outcome"));
+    }
+
+    [Fact]
+    public async Task A_domain_with_other_letters_can_send()
+    {
+        await using var session = await StartAsync(Account() with { Address = "work@b\u00FCcher.example" });
+        Assert.Equal("accepted", Text(await SendAsync(session, await DraftAsync(session)), "outcome"));
+        Assert.Equal("work@xn--bcher-kva.example", _smtp.Accepted.Single().From);
+    }
 
     [Fact]
     public async Task A_sent_draft_is_never_sent_again_also_after_a_restart()
@@ -575,7 +862,7 @@ public sealed class SendTests : IAsyncDisposable
     {
         await using var session = await StartAsync();
         var id = await DraftAsync(session);
-        Log().Begin(session.Vault.Accounts[0].Tag, id, DateTimeOffset.UtcNow);
+        Begin(session.Vault.Accounts[0].Tag, id);
 
         Assert.Equal("unknown", Text(await SendAsync(session, id), "outcome"));
         AssertNothingSent();
@@ -603,6 +890,9 @@ public sealed class SendTests : IAsyncDisposable
         { "server_refused", s => s.AnswerAfterData = "452 server-text-marker" },
         { "network", s => s.DropOn = "MAIL" },
         { "network", s => s.DropOn = "EHLO" },
+        { "network", s => s.DropOn = "DATA" },
+        { "auth_required", s => s.Answers["MAIL"] = "530 server-text-marker" },
+        { "auth_required", s => s.AnswerAfterData = "530 server-text-marker" },
         { "auth_required", s => s.Password = "another" },
         { "too_large", s => s.Capabilities = "SIZE_100" },
         { "tls_failed", s => s.Plaintext = true },
@@ -629,6 +919,15 @@ public sealed class SendTests : IAsyncDisposable
         session.Vault.Update(all => [all[0] with { Outgoing = all[0].Outgoing! with { Port = _smtp.Port } }]);
         (_smtp.RefuseRecipient, _smtp.AnswerAfterData, _smtp.DropOn, _smtp.Capabilities, _smtp.Password, _smtp.Plaintext) = (null, null, null, "", "secret-marker-password", false);
         _smtp.Answers.Clear();
+        if (reason == "auth_required")
+        {
+            // A wrong password is not tried again at once, because that can lock the account.
+            var tried = _smtp.Commands.Count(c => c == "AUTH");
+            Assert.Equal("auth_required", await session.ErrorAsync("mail_send_draft", new { draftId = id }));
+            Assert.Equal(tried, _smtp.Commands.Count(c => c == "AUTH"));
+            _clock.Ahead = TimeSpan.FromMinutes(5.1);
+        }
+
         Assert.Equal("accepted", Text(await SendAsync(session, id), "outcome"));
         Assert.Equal(2, _asked.Count);
         Assert.Single(_smtp.Accepted);
@@ -659,7 +958,7 @@ public sealed class SendTests : IAsyncDisposable
         var answer = await SendAsync(session, await DraftAsync(session));
 
         Assert.Equal("accepted", Text(answer, "outcome"));
-        Assert.Equal("by_server", Text(answer, "sentCopy"));
+        Assert.Equal("not_saved_here", Text(answer, "sentCopy"));
         Assert.Empty(Sent);
         Assert.Equal("EHLO [127.0.0.1]", _smtp.Commands.First());
         Assert.DoesNotContain(Environment.MachineName, Encoding.ASCII.GetString(_smtp.Accepted.Single().Data), StringComparison.OrdinalIgnoreCase);
@@ -701,6 +1000,27 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Empty(Sent);
     }
 
+    [Fact]
+    public async Task No_copy_goes_into_a_folder_that_is_no_longer_the_one_for_sent_mail()
+    {
+        _mail.Folders["Sent"] = new FakeFolder();
+        _mail.Folders["New"] = new FakeFolder("\\Sent");
+        await using var session = await StartAsync();
+        Assert.Equal("failed", Text(await SendAsync(session, await DraftAsync(session)), "sentCopy"));
+        Assert.Empty(Sent);
+        Assert.Empty(_mail.Folders["New"].Messages);
+    }
+
+    [Fact]
+    public async Task A_lost_answer_when_moving_the_draft_is_not_reported_as_still_there()
+    {
+        (_mail.Move, _mail.ReportCopiedUids, _mail.LoseAnswerOn) = (true, false, "UID MOVE");
+        await using var session = await StartAsync(Account(extra: Capability.Trash));
+        var answer = await SendAsync(session, await DraftAsync(session));
+        Assert.Equal("accepted", Text(answer, "outcome"));
+        Assert.Equal("unknown", Text(answer, "draft"));
+    }
+
     // Limits
 
     [Fact]
@@ -708,14 +1028,14 @@ public sealed class SendTests : IAsyncDisposable
     {
         for (var i = 0; i < SendLog.MaxPerHour; i++)
         {
-            Log().Begin("tag", $"d{i}", _clock.GetUtcNow());
+            Begin("tag", $"d{i}");
             Log().Finish("tag", $"d{i}", i % 2 == 0 ? SendState.Accepted : SendState.Unknown);
         }
 
         string Code(Action action) => Assert.Throws<MailError>(action).Code;
-        Assert.Equal("quota_reached", Code(() => Log().Begin("tag", "next", _clock.GetUtcNow())));
-        Assert.Equal("quota_reached", Code(() => Log().Ask("tag", "next", _clock.GetUtcNow())));
-        Log().Begin("other", "next", _clock.GetUtcNow());
+        Assert.Equal("quota_reached", Code(() => Log().Begin("tag", "next", null, _clock.GetUtcNow(), "")));
+        Assert.Equal("quota_reached", Code(() => Log().Ask("tag", "next", null, _clock.GetUtcNow())));
+        Begin("other", "next");
 
         // Four more full hours reach the limit for the day.
         for (var hour = 1; hour <= 4; hour++)
@@ -723,17 +1043,18 @@ public sealed class SendTests : IAsyncDisposable
             _clock.Ahead = TimeSpan.FromMinutes(61 * hour);
             for (var i = 0; i < SendLog.MaxPerHour; i++)
             {
-                Log().Begin("tag", $"d{hour}-{i}", _clock.GetUtcNow());
+                Begin("tag", $"d{hour}-{i}");
             }
         }
 
         _clock.Ahead = TimeSpan.FromHours(10);
-        Assert.Equal("quota_reached", Code(() => Log().Begin("tag", "next", _clock.GetUtcNow())));
+        Assert.Equal("quota_reached", Code(() => Log().Begin("tag", "next", null, _clock.GetUtcNow(), "")));
 
         // Old entries no longer count, but a draft that was sent stays sent.
         _clock.Ahead = TimeSpan.FromDays(30);
-        Log().Begin("tag", "next", _clock.GetUtcNow());
-        Assert.Equal("already_sent", Code(() => Log().Begin("tag", "d0", _clock.GetUtcNow())));
+        Begin("tag", "next");
+        Assert.Equal("already_sent", Code(() => Log().Begin("tag", "d0", null, _clock.GetUtcNow(), "")));
+        Assert.Equal("already_sent", Code(() => Log().Ask("tag", "d0", null, _clock.GetUtcNow())));
     }
 
     [Fact]
@@ -741,13 +1062,12 @@ public sealed class SendTests : IAsyncDisposable
     {
         for (var i = 0; i < SendLog.MaxQuestionsPerHour; i++)
         {
-            Log().Ask("tag", "d", _clock.GetUtcNow());
-            Log().Begin("tag", "d", _clock.GetUtcNow());
+            Begin("tag", "d");
             Log().Finish("tag", "d", SendState.NotSent);
         }
 
-        Assert.Equal("approval_limit", Assert.Throws<MailError>(() => Log().Ask("tag", "e", _clock.GetUtcNow())).Code);
-        Log().Ask("other", "e", _clock.GetUtcNow());
+        Assert.Equal("approval_limit", Assert.Throws<MailError>(() => Log().Ask("tag", "e", null, _clock.GetUtcNow())).Code);
+        Log().Ask("other", "e", null, _clock.GetUtcNow());
     }
 
     [Fact]
@@ -770,7 +1090,7 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Equal("send_log_unusable", await session.ErrorAsync("mail_send_draft", new { draftId = first }));
         Assert.Single(_smtp.Accepted);
 
-        Log().Reset();
+        Log().Reset([]);
         Assert.Equal("draft_not_ours", await session.ErrorAsync("mail_send_draft", new { draftId = first }));
         Assert.Equal("accepted", Text(await SendAsync(session, await DraftAsync(session, "request-3", subject: "Three")), "outcome"));
         Assert.DoesNotContain("kari", Encoding.UTF8.GetString(File.ReadAllBytes(file)));
@@ -780,11 +1100,12 @@ public sealed class SendTests : IAsyncDisposable
     public void Two_programs_at_once_cannot_both_begin()
     {
         var began = 0;
+        var question = Log().Ask("tag", "d", null, _clock.GetUtcNow());
         Parallel.For(0, 8, _ =>
         {
             try
             {
-                Log().Begin("tag", "d", _clock.GetUtcNow());
+                Log().Begin("tag", "d", null, _clock.GetUtcNow(), question);
                 Interlocked.Increment(ref began);
             }
             catch (MailError e) when (e.Code == "already_sent")
@@ -823,6 +1144,38 @@ public sealed class SendTests : IAsyncDisposable
         var saved = Account(allowed: ["a@example.com"]);
         var merged = AccountCommands.Merge(saved, saved with { AllowedRecipients = ["b@example.com", "A@example.com"] }, Capability.Send);
         Assert.Equal(["a@example.com", "b@example.com"], merged.AllowedRecipients!);
+    }
+
+    [Fact]
+    public void Recipients_removed_during_the_setup_do_not_come_back()
+    {
+        var answers = new Queue<string>(["New@example.com", "-"]);
+        var start = Account(allowed: ["a@example.com", "b@example.com"]);
+        var answered = start with { AllowedRecipients = AccountCommands.NewRecipients(_ => answers.Dequeue()) };
+        var merged = AccountCommands.Merge(start with { AllowedRecipients = ["b@example.com"] }, answered, Capability.Send);
+        Assert.Equal(["b@example.com", "new@example.com"], merged.AllowedRecipients!);
+    }
+
+    [Fact]
+    public void The_password_for_reading_is_not_suggested_for_a_server_that_has_not_had_it()
+    {
+        var account = Account() with { Host = "mail.example.com", Outgoing = null };
+        Assert.Equal("y", AccountCommands.SuggestSamePassword(account, "Mail.example.com", 465));
+        Assert.Null(AccountCommands.SuggestSamePassword(account, "relay.example.net", 465));
+
+        var own = account with { Outgoing = new("relay.example.net", 465, TlsMode.Implicit, "u", "p", true) };
+        Assert.Equal("n", AccountCommands.SuggestSamePassword(own, "relay.example.net", 465));
+        Assert.Null(AccountCommands.SuggestSamePassword(own, "relay.example.net", 587));
+        var same = account with { Outgoing = new("relay.example.net", 465, TlsMode.Implicit, null, null, true) };
+        Assert.Equal("y", AccountCommands.SuggestSamePassword(same, "relay.example.net", 465));
+    }
+
+    [Fact]
+    public void Removing_a_recipient_tells_when_another_rule_still_allows_them()
+    {
+        Assert.Contains("STILL", AccountCommands.RemovedText("work", "kari@example.com", ["@example.com"]));
+        Assert.Contains("still to: kari@example.com", AccountCommands.RemovedText("work", "@example.com", ["kari@example.com"]));
+        Assert.Equal("'work' may no longer send to kari@example.com.", AccountCommands.RemovedText("work", "kari@example.com", ["per@example.com"]));
     }
 
     [Fact]

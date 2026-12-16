@@ -11,15 +11,16 @@ using MimeKit;
 
 namespace MailMcp.Mail;
 
-/// <param name="SentCopy">saved, by_server, failed or unknown.</param>
-/// <param name="Draft">moved_to_trash or still_in_drafts.</param>
+/// <param name="SentCopy">saved, not_saved_here (the user chose that), failed or unknown.</param>
+/// <param name="Draft">moved_to_trash, still_in_drafts or unknown.</param>
 /// <param name="Refused">Recipients who are not on the list of allowed ones.</param>
 internal sealed record SendOutcome(
     string Account, string DraftId, SendState State, MailError? Reason, string? MessageId = null, string? SentCopy = null, string? Draft = null,
     bool Repeated = false, IReadOnlyList<string>? Refused = null);
 
 /// <param name="Key">Handed to the client and back. It means nothing outside this process.</param>
-internal sealed record Question(string Key, string Text);
+/// <param name="Hash">Of the exact message the user is asked about. For the tests; it is not handed out.</param>
+internal sealed record Question(string Key, string Text, string Hash);
 
 /// <summary>
 /// Sends a draft that this program made and nobody has changed, after the client has reported that the user approved
@@ -40,7 +41,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     /// <summary>What was asked. Kept here and not in the client, so that a changed or repeated answer finds nothing.</summary>
     private readonly ConcurrentDictionary<string, Pending> _pending = new();
 
-    private sealed record Pending(string AccountTag, string DraftId, string Hash, DateTimeOffset Date, string Boundary, DateTimeOffset Expires);
+    private sealed record Pending(string AccountTag, string DraftId, string Hash, DateTimeOffset Date, string Boundary, long AskedAt, string Question);
 
     /// <summary>Checks everything that can be checked before disturbing the user.</summary>
     public async Task<(SendOutcome? Outcome, Question? Question)> AskAsync(string draftId, CancellationToken ct)
@@ -61,22 +62,25 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         var boundary = "=-" + RandomNumberGenerator.GetString("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789", 24);
         var (_, hash, _) = outgoing.Build(date, boundary);
 
-        log.Ask(grant.Account.Tag, draftId, entry.Created);
-        foreach (var old in _pending.Where(p => p.Value.Expires < _time.GetUtcNow() || p.Value.DraftId == draftId))
+        var question = log.Ask(grant.Account.Tag, draftId, outgoing.ContentHash, entry.Created);
+        foreach (var old in _pending.Where(p => IsLate(p.Value) || p.Value.DraftId == draftId))
         {
             _pending.TryRemove(old);
         }
 
         var key = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
-        _pending[key] = new(grant.Account.Tag, draftId, hash, date, boundary, _time.GetUtcNow() + ApprovalTime);
-        return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? [])));
+        _pending[key] = new(grant.Account.Tag, draftId, hash, date, boundary, _time.GetTimestamp(), question);
+        return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? []), hash));
     }
+
+    /// <summary>Not by the time of day, which can be changed.</summary>
+    private bool IsLate(Pending pending) => _time.GetElapsedTime(pending.AskedAt) > ApprovalTime;
 
     /// <param name="approved">True: the user chose to send. False: said no. Null: closed the question, or it is unclear.</param>
     public async Task<SendOutcome> AnswerAsync(string draftId, string key, bool? approved, CancellationToken ct)
     {
         // Taken out first, so that one answer works once, also when two arrive together.
-        if (!_pending.TryRemove(key, out var pending) || pending.DraftId != draftId || pending.Expires < _time.GetUtcNow())
+        if (!_pending.TryRemove(key, out var pending) || pending.DraftId != draftId || (approved != false && IsLate(pending)))
         {
             throw new MailError("approval_expired", "The approval is too old, was used already, or belongs to another draft, so nothing was sent because of it. Call the tool again to ask the user once more.");
         }
@@ -85,8 +89,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         var account = grant.Account;
         if (approved == false)
         {
-            log.Decline(account.Tag, draftId);
-            return new(account.Alias, draftId, SendState.NotSent,
+            // Another session may have sent it before the user said no here.
+            return log.Decline(account.Tag, draftId, entry.ContentHash) is { } tooLate ? Repeated(account, entry, tooLate) : new(account.Alias, draftId, SendState.NotSent,
                 new("approval_declined", "The user said no. The draft is kept. Do not ask again. Ask the user in the conversation what they want changed."));
         }
 
@@ -115,9 +119,9 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         }
 
         // A process that ends from here on leaves the draft as possibly sent.
-        log.Begin(account.Tag, draftId, entry.Created);
+        log.Begin(account.Tag, draftId, outgoing.ContentHash, entry.Created, pending.Question);
         var result = await Submission.SendAsync(account, message, size, outgoing.Recipients, grant.Recheck, connections.CertificateCheckForTests, ct);
-        FinishQuietly(account, draftId, result.State);
+        FinishQuietly(account, draftId, result.Reason?.Code == "auth_required" ? SendState.SignInRefused : result.State);
         if (result.State != SendState.Accepted)
         {
             return new(account.Alias, draftId, result.State, result.Reason, message.MessageId);
@@ -125,8 +129,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         // The email is gone. Nothing below may make that look like a failure, and the caller giving up must not stop it.
         using var limited = new CancellationTokenSource(AfterSending);
-        var copy = account.Outgoing!.SaveCopy ? await SaveCopyAsync(grant, message, limited.Token) : "by_server";
-        var draft = await ClearDraftAsync(account, entry, limited.Token) ? "moved_to_trash" : "still_in_drafts";
+        var copy = account.Outgoing!.SaveCopy ? await SaveCopyAsync(grant, message, limited.Token) : "not_saved_here";
+        var draft = await ClearDraftAsync(account, entry, limited.Token);
         return new(account.Alias, draftId, SendState.Accepted, null, message.MessageId, copy, draft);
     }
 
@@ -137,8 +141,9 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         {
             log.Finish(account.Tag, draftId, state);
         }
-        catch (MailError)
+        catch (Exception)
         {
+            // Whatever went wrong with the list, the user must hear what the mail server said.
         }
     }
 
@@ -153,15 +158,22 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         return (gate.Demand(account.Alias, Capability.Send), entry);
     }
 
-    private SendOutcome? Earlier(Account account, JournalEntry entry) => log.Earlier(account.Tag, entry.DraftId) is not { } earlier ? null
-        : earlier.State == SendState.Accepted
+    private SendOutcome? Earlier(Account account, JournalEntry entry) =>
+        log.Earlier(account.Tag, entry.DraftId, entry.ContentHash) is { } earlier ? Repeated(account, entry, earlier) : null;
+
+    private static SendOutcome Repeated(Account account, JournalEntry entry, SendEntry earlier) =>
+        earlier.State == SendState.Accepted
             ? new(account.Alias, entry.DraftId, SendState.Accepted, null, entry.MessageId, Repeated: true)
             : new(account.Alias, entry.DraftId, SendState.Unknown, new("unknown_outcome",
                 "An earlier attempt may have sent this email. It is not sent again. Ask the user to look in Sent, or to ask the recipient."), entry.MessageId, Repeated: true);
 
+    /// <summary>A domain with other letters than a-z comes back from a saved draft in its encoded form.</summary>
+    private static bool SameAddress(string a, string b) =>
+        new MailboxAddress("", a).GetAddress(idnEncode: true).Equals(new MailboxAddress("", b).GetAddress(idnEncode: true), StringComparison.OrdinalIgnoreCase);
+
     private static SendOutcome? Problem(Account account, JournalEntry entry, Outgoing outgoing)
     {
-        if (outgoing.ContentHash != entry.ContentHash || !outgoing.From.Address.Equals(account.Address, StringComparison.OrdinalIgnoreCase))
+        if (outgoing.ContentHash != entry.ContentHash || !SameAddress(outgoing.From.Address, account.Address))
         {
             throw Changed(null);
         }
@@ -216,7 +228,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
                 // A folder made later under the same name may have another purpose.
                 var now = await Folders.ValidityAsync(client, [sent], token);
-                if (!now.TryGetValue(sent, out var validity) || grant.Account.FolderValidity?.GetValueOrDefault(sent) != validity)
+                if (!now.TryGetValue(sent, out var validity) || grant.Account.FolderValidity?.GetValueOrDefault(sent) != validity
+                    || !Folders.IsUsableForSent(await Folders.ListAsync(client, token), sent))
                 {
                     return "failed";
                 }
@@ -238,22 +251,28 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     }
 
     /// <summary>A draft that stays could be sent a second time by hand. Moving it needs the permission for Trash.</summary>
-    private async Task<bool> ClearDraftAsync(Account account, JournalEntry entry, CancellationToken ct)
+    private async Task<string> ClearDraftAsync(Account account, JournalEntry entry, CancellationToken ct)
     {
+        const string Still = "still_in_drafts";
         if (!account.Capabilities.HasFlag(Capability.Trash))
         {
-            return false;
+            return Still;
         }
 
         try
         {
             var reference = MessageRef.Parse(entry.Ref!);
             var (changes, _) = await organizer.TrashAsync(gate.Demand(reference, Capability.Trash), [reference], ct);
-            return changes is [{ Outcome: "done" }];
+            return changes is [{ Outcome: var outcome }] ? outcome switch { "done" => "moved_to_trash", "unknown" => "unknown", _ => Still } : "unknown";
+        }
+        catch (MailError)
+        {
+            // Refused before anything was moved. What happens later is reported as an outcome.
+            return Still;
         }
         catch (Exception)
         {
-            return false;
+            return "unknown";
         }
     }
 
@@ -263,7 +282,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     /// </summary>
     internal static string Describe(Account account, Outgoing mail, IReadOnlyList<string> warnings)
     {
-        var text = new StringBuilder("Send this email? Check the recipients and the text.\n\n");
+        var hidden = 0;
+        var text = new StringBuilder();
         foreach (var to in mail.To)
         {
             text.Append("To: ").Append(Person(to)).Append('\n');
@@ -275,7 +295,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         }
 
         text.Append("From: ").Append(account.Address).Append('\n');
-        text.Append("Subject: ").Append(Line(mail.Subject, 300)).Append('\n');
+        text.Append("Subject: ").Append(Line(mail.Subject)).Append('\n');
         if (mail.Files.Count == 0)
         {
             text.Append("Attachments: none\n");
@@ -283,15 +303,20 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         foreach (var file in mail.Files)
         {
-            text.Append(CultureInfo.InvariantCulture, $"Attachment: {Line(file.Name, 100)} ({Math.Max(1, file.Content.Length / 1024)} KB)\n");
+            text.Append(CultureInfo.InvariantCulture, $"Attachment: {Line(file.Name)} ({Math.Max(1, file.Content.Length / 1024)} KB)\n");
         }
 
-        foreach (var warning in warnings)
+        foreach (var warning in warnings.Where(DraftText.KnownWarnings.Contains))
         {
             text.Append("Note: ").Append(warning).Append('\n');
         }
 
-        var body = TextExtractor.RemoveInvisible(mail.Text, out _);
+        var body = Show(mail.Text);
+        if (hidden > 0)
+        {
+            text.Append("Note: This email has characters that cannot be seen and may change how the text reads. They are shown here as [U+...].\n");
+        }
+
         var cut = body.Length > MaxTextShown;
         text.Append(cut
             ? $"\nONLY THE FIRST {MaxTextShown} OF {body.Length} CHARACTERS ARE SHOWN. Read the rest in your Drafts folder before you send.\n\n"
@@ -301,16 +326,20 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             text.Append("> ").Append(line).Append('\n');
         }
 
-        return text.ToString().TrimEnd('\n');
+        return "Send this email? Check the recipients and the text.\n\n" + text.ToString().TrimEnd('\n');
 
-        static string Line(string value, int length)
+        string Show(string value)
         {
-            var clean = TextExtractor.RemoveInvisible(value.ReplaceLineEndings(" ").Replace('\t', ' '), out _).Trim();
-            return clean.Length > length ? clean[..length] + "..." : clean;
+            var visible = TextExtractor.ShowInvisible(value, out var found);
+            hidden += found;
+            return visible;
         }
 
-        static string Person(MailboxAddress person) =>
-            string.IsNullOrWhiteSpace(person.Name) ? person.Address : $"{person.Address} (named \"{Line(person.Name, 60)}\")";
+        // Never cut: the end of a file name says what kind of file it is.
+        string Line(string value) => Show(value.ReplaceLineEndings(" ").Replace('\t', ' ')).Trim();
+
+        string Person(MailboxAddress person) =>
+            string.IsNullOrWhiteSpace(person.Name) ? person.Address : $"{person.Address} (named \"{Line(person.Name)}\")";
     }
 
     private static MailError Changed(Exception? cause) => new("draft_changed",

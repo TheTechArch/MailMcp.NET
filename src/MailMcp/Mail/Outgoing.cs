@@ -32,7 +32,7 @@ internal sealed record Outgoing
     public static Outgoing? Read(MimeMessage message)
     {
         if (message.From.Count != 1 || message.From[0] is not MailboxAddress from || message.MessageId is null
-            || message.To.Concat(message.Cc).Any(a => a is not MailboxAddress)
+            || message.To.Concat(message.Cc).Append(from).Any(a => a is not MailboxAddress { Route.Count: 0 })
             || message.Bcc.Count + message.ReplyTo.Count + message.ResentFrom.Count + message.ResentTo.Count + message.ResentCc.Count + message.ResentBcc.Count > 0
             || message.Sender is not null || message.ResentSender is not null)
         {
@@ -67,11 +67,14 @@ internal sealed record Outgoing
 
         return !text.IsPlain || text.IsAttachment ? null : new Outgoing
         {
-            From = from, To = [.. message.To.Mailboxes], Cc = [.. message.Cc.Mailboxes], Subject = message.Subject ?? "",
+            From = Plain(from), To = [.. message.To.Mailboxes.Select(Plain)], Cc = [.. message.Cc.Mailboxes.Select(Plain)], Subject = message.Subject ?? "",
             MessageId = message.MessageId, InReplyTo = message.InReplyTo, References = [.. message.References],
             Text = text.Text.ReplaceLineEndings("\n").TrimEnd('\n'), Files = files,
         };
     }
+
+    /// <summary>Only what is compared and shown.</summary>
+    private static MailboxAddress Plain(MailboxAddress address) => new(address.Name ?? "", address.Address);
 
     /// <summary>Of a message that is not saved yet, in the form in which it can be read back.</summary>
     public static string? HashOf(MimeMessage message)

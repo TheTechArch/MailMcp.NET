@@ -34,6 +34,9 @@ public sealed class FakeSmtpServer : IAsyncDisposable
     /// <summary>Takes the message and drops the connection without an answer.</summary>
     public bool LoseAnswer { get; set; }
 
+    /// <summary>Drops the connection after the first line of the message.</summary>
+    public bool DropDuringData { get; set; }
+
     /// <summary>Drops the connection when this command arrives.</summary>
     public string? DropOn { get; set; }
 
@@ -163,8 +166,19 @@ public sealed class FakeSmtpServer : IAsyncDisposable
                     await Send("354 go on");
                     using (var data = new MemoryStream())
                     {
-                        while (await ReadLine() is { } next && !next.AsSpan().SequenceEqual(".\r\n"u8))
+                        // Without the dot at the end there is no message, as in a real server.
+                        while (true)
                         {
+                            if (await ReadLine() is not { } next || DropDuringData)
+                            {
+                                return;
+                            }
+
+                            if (next.AsSpan().SequenceEqual(".\r\n"u8))
+                            {
+                                break;
+                            }
+
                             data.Write(next[0] == '.' ? next.AsSpan(1) : next);
                         }
 

@@ -262,6 +262,33 @@ public static class TextExtractor
         return output.ToString();
     }
 
+    /// <summary>
+    /// Shows characters that cannot be seen but can reorder or carry text, as in <c>[U+202E]</c>. For what the user is
+    /// asked to approve: leaving them out would show another text than the one that is sent.
+    /// </summary>
+    internal static string ShowInvisible(string text, out int shown)
+    {
+        var output = new StringBuilder(text.Length);
+        shown = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            // The two joiners only shape letters and emoji. The fillers are letters without a visible form.
+            RemoveInvisible(rune.ToString(), out var removed);
+            if (removed > 0 || rune.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0
+                || (Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format && rune.Value is not (0x200C or 0x200D)))
+            {
+                output.Append(CultureInfo.InvariantCulture, $"[U+{rune.Value:X4}]");
+                shown++;
+            }
+            else
+            {
+                output.Append(rune.ToString());
+            }
+        }
+
+        return output.ToString();
+    }
+
     private static string Tidy(string text)
     {
         var output = new StringBuilder(text.Length);

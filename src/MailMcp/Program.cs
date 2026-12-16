@@ -74,7 +74,7 @@ try
         case ["sends", "list"]:
             return accounts.ListSends(SendLog.ForCurrentUser());
         case ["sends", "reset"]:
-            return AccountCommands.ResetSends(SendLog.ForCurrentUser());
+            return AccountCommands.ResetSends(SendLog.ForCurrentUser(), Journal.ForCurrentUser());
         case ["vault", "trust-current"]:
             vault.TrustCurrent();
             Console.WriteLine("The saved accounts are used again. Check them with: mailmcp account list");

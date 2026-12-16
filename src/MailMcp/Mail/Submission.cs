@@ -23,15 +23,15 @@ internal static class Submission
     }
 
     /// <param name="recipients">The ones the user approved. They, and not the headers, decide who gets the message.</param>
-    /// <param name="lastCheck">Runs after signing in and immediately before the message is handed over.</param>
+    /// <param name="check">Runs before the password, before the recipients and before the message itself are handed over.</param>
     public static async Task<SubmissionResult> SendAsync(
-        Account account, MimeMessage message, int size, IReadOnlyList<MailboxAddress> recipients, Action lastCheck,
+        Account account, MimeMessage message, int size, IReadOnlyList<MailboxAddress> recipients, Action check,
         RemoteCertificateValidationCallback? checkForTests, CancellationToken ct)
     {
-        var request = new Request(message, new MailboxAddress("", account.Address), recipients);
+        var request = new Request(message, new MailboxAddress("", new MailboxAddress("", account.Address).GetAddress(idnEncode: true)), recipients, check);
         try
         {
-            var (client, traffic) = await OpenAsync(account, checkForTests, ct);
+            var (client, traffic) = await OpenAsync(account, checkForTests, ct, check);
             await using (traffic)
             using (client)
             {
@@ -40,7 +40,7 @@ internal static class Submission
                     return NotSent("too_large", "The email is larger than the outgoing mail server accepts. The draft is kept.");
                 }
 
-                lastCheck();
+                check();
                 await client.SendAsync(Outgoing.Format, request, ct);
                 return new(SendState.Accepted, null);
             }
@@ -58,6 +58,11 @@ internal static class Submission
                 SmtpErrorCode.SenderNotAccepted => NotSent("sender_refused", "The outgoing mail server does not let this account send from its address. The draft is kept.", e),
                 _ => NotSent("server_refused", "The outgoing mail server refused the email. The draft is kept.", e),
             };
+        }
+        catch (ServiceNotAuthenticatedException e)
+        {
+            // Code 530, also as the answer to the message: a clear refusal.
+            return new(SendState.NotSent, SignInRefused(account, e));
         }
         catch (Exception e) when (request.Started)
         {
@@ -85,7 +90,7 @@ internal static class Submission
     internal static MailError SignInRefused(Account account, Exception? cause) => new("auth_required",
         $"The outgoing mail server refused the sign-in. The draft is kept. The user can check the settings in a terminal with: mailmcp account allow {account.Alias} send", cause);
 
-    private static async Task<(Client, LimitedStream)> OpenAsync(Account account, RemoteCertificateValidationCallback? checkForTests, CancellationToken ct)
+    private static async Task<(Client, LimitedStream)> OpenAsync(Account account, RemoteCertificateValidationCallback? checkForTests, CancellationToken ct, Action? beforeSignIn = null)
     {
         if (account.Outgoing is not { } server)
         {
@@ -94,7 +99,7 @@ internal static class Submission
 
         // Without a name of its own, the library tells the server this computer's address in the local network.
         return await SecureConnection.OpenAsync(new Client { LocalDomain = "[127.0.0.1]" }, "SMTP", server.Host, server.Port, server.Tls,
-            server.UserName ?? account.UserName, server.UserName is null ? account.Password : server.Password ?? "", checkForTests, ct);
+            server.UserName ?? account.UserName, server.UserName is null ? account.Password : server.Password ?? "", checkForTests, ct, beforeSignIn);
     }
 
     private static SubmissionResult NotSent(string code, string nextStep, Exception? cause = null) =>
@@ -109,12 +114,18 @@ internal static class Submission
     }
 
     /// <summary>Notes how far it came, because that decides whether the email may have gone out.</summary>
-    private sealed class Request(MimeMessage message, MailboxAddress sender, IEnumerable<MailboxAddress> recipients) : SendRequest(message, sender, recipients)
+    private sealed class Request(MimeMessage message, MailboxAddress sender, IEnumerable<MailboxAddress> recipients, Action check) : SendRequest(message, sender, recipients)
     {
         public bool Started { get; private set; }
         public bool Completed { get; private set; }
 
-        public override void OnStarted(IMailTransport transport) => Started = true;
+        /// <summary>The server has accepted the recipients and waits for the message. Stopping here sends nothing.</summary>
+        public override void OnStarted(IMailTransport transport)
+        {
+            check();
+            Started = true;
+        }
+
         public override void OnCompleted(IMailTransport transport, SendResult result) => Completed = true;
     }
 }

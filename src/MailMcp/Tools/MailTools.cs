@@ -368,7 +368,12 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         repeated = outcome.Repeated ? true : (bool?)null,
         reason = outcome.Reason?.Code,
         nextStep = outcome.Reason?.NextStep
-            ?? (outcome.Draft == "still_in_drafts" ? "The draft is still in the Drafts folder. Tell the user, so that they do not send it a second time." : null),
+            ?? outcome.Draft switch
+            {
+                "still_in_drafts" => "The draft is still in the Drafts folder. Tell the user, so that they do not send it a second time.",
+                "unknown" => "The draft may still be in the Drafts folder. Tell the user, so that they do not send it a second time.",
+                _ => null,
+            },
         messageId = outcome.MessageId,
         sentCopy = outcome.SentCopy,
         draft = outcome.Draft,

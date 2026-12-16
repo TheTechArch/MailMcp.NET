@@ -27,6 +27,8 @@ public sealed class Journal(string folder)
     public JournalEntry? Find(string accountTag, string requestId) =>
         Read().FirstOrDefault(e => e.AccountTag == accountTag && e.RequestId == requestId);
 
+    public IReadOnlyList<JournalEntry> All() => Read();
+
     public JournalEntry? FindDraft(string draftId) => Read().FirstOrDefault(e => e.DraftId == draftId);
 
     /// <summary>True only for the very message we saved. Editing a draft gives it a new reference.</summary>

@@ -72,6 +72,9 @@ Known limits, accepted for now:
 
 - **Sending.** An approval can be given by a hook, a client setting or another program, so it proves nothing. A misled assistant can then send to the allowed recipients, within the limits. A whole domain on the list makes that larger. The list of allowed recipients is visible to the assistant.
 - The list of sent emails is encrypted for the Windows user and checked against an older copy, as the vault is. A program running as the user can still change both. The list of drafts is a plain file: a program that can write files could register another message in Drafts as ours, but it is still shown in full, and only goes to allowed recipients.
+- Allowed addresses are compared without regard to upper and lower case, also before the `@`. A mail host where `Sales` and `sales` are different people would be an exception we have not met.
+- The limits per hour and day, and the pause after a no, use the computer's clock. Setting it forward shortens them. That needs administrator rights in Windows. Never sending twice, and the 5 minutes for an approval, do not depend on the clock.
+- Withdrawing a permission or a recipient stops an email until the server asks for the message itself. After that it cannot be called back.
 - Text over 6000 characters is cut in the question, which says so at the top of the text. How a client shows a long question is not in our control.
 - A draft that stays in Drafts after sending can be sent again by hand.
 - When the program ends between the hand-over and noting the answer, the email counts as possibly sent, although it may not have been.

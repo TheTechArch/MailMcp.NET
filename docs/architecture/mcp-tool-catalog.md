@@ -277,11 +277,11 @@ Example: `{ "refs": ["press.7k2f9q:INBOX:1718000000:4711"] }`
 |---|---|
 | Description for the AI | Ask the user to approve sending a draft that you created. It is sent only if they accept. |
 | Input | `draftId` |
-| Output | `outcome` (`accepted`, `not_sent`, `unknown`), `reason?`, `nextStep?`, `messageId?`, `sentCopy?` (`saved`, `by_server`, `failed`, `unknown`), `draft?` (`moved_to_trash`, `still_in_drafts`), `repeated?`, `untrusted.notAllowed?` (refused recipients). Not built: a search in Sent after `unknown` |
+| Output | `outcome` (`accepted`, `not_sent`, `unknown`), `reason?`, `nextStep?`, `messageId?`, `sentCopy?` (`saved`, `not_saved_here` when the user chose that, `failed`, `unknown`), `draft?` (`moved_to_trash`, `still_in_drafts`, `unknown`), `repeated?`, `untrusted.notAllowed?` (refused recipients). Not built: a search in Sent after `unknown` |
 | Side effects | Sends one email |
 | Repeated calls | After `accepted` or `unknown`: returns that outcome and sends nothing. After `not_sent`: a new attempt with a new approval. After a decline: refused for one hour |
 | Reasons for `not_sent` | `recipient_not_allowed`, `approval_declined`, `approval_cancelled`, `recipient_refused`, `sender_refused`, `server_refused`, `too_large`, `auth_required`, `tls_failed`, `network`, `timeout`, `no_outgoing_server`, `not_permitted`, `busy` |
-| Extra errors, nothing sent | `too_many_recipients`, `quota_reached`, `approval_limit`, `approval_unavailable`, `approval_expired`, `approval_declined` (again within an hour), `draft_changed`, `draft_not_ours`, `send_log_unusable` |
+| Extra errors, nothing sent | `too_many_recipients`, `quota_reached`, `approval_limit`, `approval_unavailable`, `approval_expired`, `approval_declined` (again within an hour), `draft_changed`, `draft_not_ours`, `send_log_unusable`, `auth_required` (within 5 minutes of a refused sign-in) |
 | Security | SEC-15, SEC-17, SEC-18, SEC-19, SEC-25. Marked `anthropic/requiresUserInteraction` |
 
 ```mermaid

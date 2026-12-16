@@ -15,17 +15,23 @@ public enum SendState
     Accepted,
     NotSent,
     Unknown,
+
+    /// <summary>Not sent, because the outgoing server refused the password. Trying again at once can lock the account.</summary>
+    SignInRefused,
 }
 
 /// <summary>Holds no addresses, subject or text.</summary>
-public sealed record SendEntry(string AccountTag, string DraftId, SendState State, DateTimeOffset At)
+/// <param name="Content">The content hash, so that the same email is known again under another draft ID. Missing in older entries.</param>
+/// <param name="Question">Which question it belongs to, across processes. Missing in older entries.</param>
+public sealed record SendEntry(string AccountTag, string DraftId, SendState State, DateTimeOffset At, string? Content = null, string? Question = null)
 {
     /// <summary>The email may have gone out, so it is never sent again.</summary>
     public bool MayHaveGone => State is SendState.Sending or SendState.Accepted or SendState.Unknown;
 }
 
 /// <param name="NotBefore">Set when the list was lost. Older drafts may have been sent already.</param>
-public sealed record SendLogData(long Generation, DateTimeOffset NotBefore, IReadOnlyList<SendEntry> Entries);
+/// <param name="Refused">IDs and content hashes of the drafts that existed then. Unlike the time, this does not depend on the clock.</param>
+public sealed record SendLogData(long Generation, DateTimeOffset NotBefore, IReadOnlyList<SendEntry> Entries, IReadOnlyList<string>? Refused = null);
 
 /// <summary>
 /// What was sent, and how often the user was asked, across processes and restarts (SEC-19, FR-COMP-10). Encrypted like
@@ -39,6 +45,8 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
     public const int MaxPerDay = 50;
     public const int MaxQuestionsPerHour = 20;
 
+    private static readonly TimeSpan SignInPause = TimeSpan.FromMinutes(5);
+
     private static readonly byte[] Purpose = "MailMcp send log v1"u8.ToArray();
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -46,61 +54,99 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
 
     public static SendLog ForCurrentUser() => new(UserFolder.Path, new RegistryGenerationStore(valueName: "SendLogGeneration"));
 
-    public IReadOnlyList<SendEntry> Entries() => Load().Entries;
+    public IReadOnlyList<SendEntry> Entries() => Read().Entries;
 
     /// <summary>The newest entry that says the draft may have gone out.</summary>
-    public SendEntry? Earlier(string accountTag, string draftId) => Earlier(Load(), accountTag, draftId);
+    public SendEntry? Earlier(string accountTag, string draftId, string? content) => Earlier(Read().Entries, accountTag, draftId, content);
 
-    /// <summary>Notes that the user is asked, or refuses. Both count, so an assistant cannot wear the user down.</summary>
-    public void Ask(string accountTag, string draftId, DateTimeOffset created) => Change(data =>
+    /// <summary>Notes that the user is asked. Questions count, so an assistant cannot wear the user down.</summary>
+    /// <returns>The question. Only the newest one for a draft can be answered with yes, in whichever process it was asked.</returns>
+    public string Ask(string accountTag, string draftId, string? content, DateTimeOffset created)
     {
-        Demand(data, accountTag, draftId, created);
+        var question = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
+        Change(data => Ask(data, accountTag, draftId, content, created, question));
+        return question;
+    }
+
+    private IReadOnlyList<SendEntry> Ask(SendLogData data, string accountTag, string draftId, string? content, DateTimeOffset created, string question)
+    {
+        Demand(data, accountTag, draftId, content, created);
         var now = _time.GetUtcNow();
-        var recent = data.Entries.Where(e => e.AccountTag == accountTag && now - e.At < TimeSpan.FromHours(1)).ToList();
-        if (recent.Any(e => e.DraftId == draftId && e.State == SendState.Declined))
+        var recent = data.Entries.Where(e => now - e.At < TimeSpan.FromHours(1)).ToList();
+        if (recent.Any(e => Same(e, accountTag, draftId, content) && e.State == SendState.Declined))
         {
             throw new MailError("approval_declined", "The user said no to sending this draft less than an hour ago. Do not ask again. Ask the user in the conversation what they want changed.");
         }
 
-        return recent.Count(e => e.State == SendState.Asked) >= MaxQuestionsPerHour
+        return recent.Count(e => e.AccountTag == accountTag && e.State == SendState.Asked) >= MaxQuestionsPerHour
             ? throw new MailError("approval_limit", $"The user has been asked {MaxQuestionsPerHour} times within an hour. The drafts are kept. Try again later, or the user can send them in their mail program.")
-            : [.. data.Entries, new(accountTag, draftId, SendState.Asked, now)];
-    });
+            : [.. data.Entries, new(accountTag, draftId, SendState.Asked, now, content, question)];
+    }
 
-    public void Decline(string accountTag, string draftId) =>
-        Change(data => [.. data.Entries, new(accountTag, draftId, SendState.Declined, _time.GetUtcNow())]);
+    /// <summary>A no also ends the questions about this draft in other processes.</summary>
+    /// <returns>An attempt that came first. Then the no was too late.</returns>
+    public SendEntry? Decline(string accountTag, string draftId, string? content)
+    {
+        SendEntry? earlier = null;
+        Change(data =>
+        {
+            earlier = Earlier(data.Entries, accountTag, draftId, content);
+            return [.. data.Entries, new(accountTag, draftId, SendState.Declined, _time.GetUtcNow(), content)];
+        });
+        return earlier;
+    }
 
     /// <summary>Must succeed before the mail server is contacted. From then on the draft counts as possibly sent.</summary>
-    public void Begin(string accountTag, string draftId, DateTimeOffset created) => Change(data =>
+    public void Begin(string accountTag, string draftId, string? content, DateTimeOffset created, string question) => Change(data =>
     {
-        Demand(data, accountTag, draftId, created);
-        return [.. data.Entries, new(accountTag, draftId, SendState.Sending, _time.GetUtcNow())];
+        Demand(data, accountTag, draftId, content, created);
+
+        // By order and not by time, so that a changed clock makes no difference.
+        var last = data.Entries.LastOrDefault(e => Same(e, accountTag, draftId, content) && e.State is SendState.Asked or SendState.Declined);
+        if (last?.State == SendState.Declined)
+        {
+            throw new MailError("approval_declined", "The user said no to sending this draft in another session, so it was not sent. Do not ask again. Ask the user in the conversation what they want changed.");
+        }
+
+        return last?.Question != question
+            ? throw new MailError("approval_expired", "The user has been asked about this draft again in another session, so this answer does not count and nothing was sent because of it.")
+            : [.. data.Entries, new(accountTag, draftId, SendState.Sending, _time.GetUtcNow(), content, question)];
     });
 
     public void Finish(string accountTag, string draftId, SendState state) => Change(data =>
         [.. data.Entries.Select(e => e.AccountTag == accountTag && e.DraftId == draftId && e.State == SendState.Sending ? e with { State = state } : e)]);
 
+    /// <summary>The user has just signed in with the settings in a terminal.</summary>
+    public void SignInWorks(string accountTag) => Change(data =>
+        [.. data.Entries.Select(e => e.AccountTag == accountTag && e.State == SendState.SignInRefused ? e with { State = SendState.NotSent } : e)]);
+
     /// <summary>Only for a person at the terminal. Drafts from before this moment cannot be sent any more.</summary>
-    public void Reset()
+    /// <param name="drafts">Every draft there is now.</param>
+    public void Reset(IEnumerable<JournalEntry> drafts)
     {
         Directory.CreateDirectory(folder);
         using var held = Lock();
-        Save(new(0, _time.GetUtcNow(), []));
+        Save(new(0, _time.GetUtcNow(), [], [.. drafts.SelectMany(d => new[] { d.DraftId, d.ContentHash }).OfType<string>()]));
     }
 
-    private void Demand(SendLogData data, string accountTag, string draftId, DateTimeOffset created)
+    private void Demand(SendLogData data, string accountTag, string draftId, string? content, DateTimeOffset created)
     {
-        if (Earlier(data, accountTag, draftId) is not null)
+        if (Earlier(data.Entries, accountTag, draftId, content) is not null)
         {
             throw new MailError("already_sent", "This draft was sent, or may have been sent. It is never sent twice.");
         }
 
-        if (created <= data.NotBefore)
+        if (created <= data.NotBefore || data.Refused?.Any(r => r == draftId || r == content) == true)
         {
             throw new MailError("draft_not_ours", "This draft is older than the list of sent emails, so it may have been sent already. The user can send it in their mail program.");
         }
 
         var now = _time.GetUtcNow();
+        if (data.Entries.Any(e => e.AccountTag == accountTag && e.State == SendState.SignInRefused && now - e.At < SignInPause))
+        {
+            throw new MailError("auth_required", "The outgoing mail server refused the sign-in less than 5 minutes ago. It is not tried again yet, so that the account is not locked. The draft is kept. The user can check the settings in a terminal with: mailmcp account allow <name> send");
+        }
+
         int Since(TimeSpan period) => data.Entries.Count(e => e.AccountTag == accountTag && e.MayHaveGone && now - e.At < period);
         if (Since(TimeSpan.FromHours(1)) >= MaxPerHour || Since(TimeSpan.FromDays(1)) >= MaxPerDay)
         {
@@ -108,8 +154,27 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
         }
     }
 
-    private static SendEntry? Earlier(SendLogData data, string accountTag, string draftId) =>
-        data.Entries.LastOrDefault(e => e.AccountTag == accountTag && e.DraftId == draftId && e.MayHaveGone);
+    private static SendEntry? Earlier(IReadOnlyList<SendEntry> entries, string accountTag, string draftId, string? content) =>
+        entries.LastOrDefault(e => Same(e, accountTag, draftId, content) && e.MayHaveGone);
+
+    /// <summary>The list of drafts is a plain file, so another draft ID alone does not show that it is another email.</summary>
+    private static bool Same(SendEntry entry, string accountTag, string draftId, string? content) =>
+        (entry.AccountTag == accountTag && entry.DraftId == draftId) || (content is not null && entry.Content == content);
+
+    /// <summary>With the lock, because a list read while another process saves looks older than it should be.</summary>
+    private SendLogData Read()
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            using var held = Lock();
+            return Load();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw Unusable(e);
+        }
+    }
 
     private void Change(Func<SendLogData, IReadOnlyList<SendEntry>> change)
     {
@@ -123,7 +188,7 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
             // What may have gone out is kept for good.
             Save(data with { Entries = [.. change(data).Where(e => e.MayHaveGone || e.At > old)] });
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
         {
             throw Unusable(e);
         }
