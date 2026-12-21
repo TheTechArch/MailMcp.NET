@@ -155,9 +155,16 @@ internal static partial class DraftText
         string? html = null;
         if (request.Html is { } given)
         {
-            // The body is empty then, so it now holds only the quoted or forwarded original.
+            // The body is empty then, so it now holds only the quoted or forwarded original. It is added after cleaning,
+            // so that nothing the assistant left open, such as a comment, can swallow it.
             var earlier = body.Trim('\n');
-            html = HtmlMail.Clean(earlier.Length == 0 ? given : $"{given}\n<br><br>\n<div>{HtmlMail.Escape(earlier)}</div>", out var removed);
+            html = HtmlMail.Clean(given, out var removed);
+            if (earlier.Length > 0 && html.Length <= HtmlMail.MaxLength)
+            {
+                html = HtmlMail.Clean($"{html}\n<br><br>\n<div>{HtmlMail.Escape(earlier)}</div>", out var more);
+                removed += more;
+            }
+
             if (removed > 0)
             {
                 warnings.Add(HtmlRemoved(removed.ToString(CultureInfo.InvariantCulture)));

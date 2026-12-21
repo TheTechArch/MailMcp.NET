@@ -686,12 +686,98 @@ public sealed class SendTests : IAsyncDisposable
     [InlineData("<svg><a href=\"https://a.example\">x</a></svg>y", "y")]
     [InlineData("<form><input value=\"x\"></form><iframe src=\"https://a.example\"></iframe>y", "y")]
     [InlineData("<style>p{display:none}</style><p>y</p>", "<p>y</p>")]
-    [InlineData("<table border=\"1\" cellpadding=\"4\"><tr><td colspan=\"2\" bgcolor=\"#eee\">x</td></tr></table>", "<table border=\"1\" cellpadding=\"4\"><tbody><tr><td colspan=\"2\" bgcolor=\"#eee\">x</td></tr></tbody></table>")]
+
+    // Free words would be sent without being shown.
+    [InlineData("<font face=\"Inter\" color=\"red\" size=\"4\">A</font>", "<font color=\"red\" size=\"4\">A</font>")]
+    [InlineData("<p style=\"font-family: Account 12345678\">A</p>", "<p>A</p>")]
+    [InlineData("<p style=\"font-family: Arial, 'Segoe UI', sans-serif\">A</p>", "<p style=\"font-family: Arial, 'Segoe UI', sans-serif\">A</p>")]
+    [InlineData("<p style=\"color: secretword; background-color: rgb(1,2,3)\">A</p>", "<p style=\"background-color: rgb(1,2,3)\">A</p>")]
+    [InlineData("<p align=\"secret\" width=\"10\">A</p>", "<p>A</p>")]
+    [InlineData("<td>A</td>", "A")]
+
+    // Formatting whose meaning the question cannot show.
+    [InlineData("<ul style=\"list-style-type: 'Step'\"><li>Mix</li></ul>", "<ul><li>Mix</li></ul>")]
+    [InlineData("<ol start=\"3\" type=\"a\"><li>Review</li></ol>", "<ol><li>Review</li></ol>")]
+    [InlineData("<s>Monday</s> <del>x</del><ins>y</ins> <sup>2</sup>", "Monday xy 2")]
+    [InlineData("<pre>A    B</pre>", "A    B")]
+    [InlineData("<p style=\"text-transform: uppercase; letter-spacing: 9px; white-space: pre\">mW</p>", "<p>mW</p>")]
+    [InlineData("<p style=\"margin-left: -500px; padding-left: 5000px; line-height: 1.2\">A</p>", "<p style=\"line-height: 1.2\">A</p>")]
+    [InlineData("<p style=\"text-decoration: line-through\">A</p>", "<p>A</p>")]
+    [InlineData("<table border=\"1\" cellpadding=\"4\"><tr><td colspan=\"2\" bgcolor=\"#eee\">x</td></tr></table>", "<table border=\"1\" cellpadding=\"4\"><tbody><tr><td bgcolor=\"#eee\">x</td></tr></tbody></table>")]
     public void The_html_keeps_only_what_can_be_shown(string html, string expected)
     {
         var cleaned = HtmlMail.Clean(html, out _);
         Assert.Equal(expected, cleaned);
         Assert.True(HtmlMail.IsClean(cleaned));
+    }
+
+    [Theory]
+    [InlineData("<p>Note<table><tr><td>Item</td></tr></table></p>")]
+    [InlineData(" Hello")]
+    [InlineData("<b>a<i>b</b>c</i>")]
+    [InlineData("<table><tr><td>a</td><p>b</p></tr></table>")]
+    [InlineData("<a href=\"https://a.example\"><div>x</div></a>")]
+    public void Cleaning_twice_gives_the_same(string html)
+    {
+        var once = HtmlMail.Clean(html, out _);
+        Assert.True(HtmlMail.IsClean(once), once);
+    }
+
+    [Theory]
+    [InlineData("https://example.com/april", "https://example.com/April", true)]
+    [InlineData("https://example.com/April", "https://example.com/April", false)]
+    [InlineData("EXAMPLE.com", "https://example.com/", false)]
+    [InlineData("example.com", "https://example.com.evil.example/", true)]
+    [InlineData("example.com", "https://evil.example/example.com", true)]
+    [InlineData("http://example.com", "https://example.com", true)]
+    [InlineData("kari@example.com", "mailto:Kari@Example.com", false)]
+    [InlineData("kari@example.com", "mailto:ola@example.com", true)]
+    [InlineData("kari@example.com", "https://example.com", true)]
+    [InlineData("Read more", "https://evil.example", false)]
+    public void A_link_is_misleading_when_its_text_is_another_address(string text, string target, bool misleading) =>
+        Assert.Equal(misleading, HtmlMail.IsMisleading(text, target));
+
+    [Fact]
+    public void Text_and_question_keep_numbers_and_exact_link_addresses()
+    {
+        const string Html = "<ol><li>One</li><li>Two</li></ol><ul><li>Dot</li></ul><p><a href=\"https://example.com/April\">https://example.com/april</a></p>";
+        Assert.Equal("1. One\n2. Two\n\n- Dot\n\nhttps://example.com/april <https://example.com/April>", HtmlMail.ToText(Html, question: false));
+        Assert.Contains("1. One\n2. Two", HtmlMail.ToText(Html, question: true));
+    }
+
+    [Fact]
+    public async Task A_formatted_reply_keeps_the_quote_after_an_unclosed_comment()
+    {
+        _mail.Folders["INBOX"].Messages.Add(new FakeMessage
+        {
+            Uid = 1, Raw = "From: kari@example.com\r\nMessage-Id: <a@x>\r\nSubject: Pris\r\nContent-Type: text/plain\r\n\r\nHva koster den?\r\n",
+        });
+        await using var session = await StartAsync();
+        await session.CallAsync("mail_create_draft", new
+        {
+            requestId = "request-h5", kind = "reply", @ref = $"work.{session.Vault.Accounts[0].Tag}:INBOX:1000:1", body = "", html = "<p>Takk</p><!-- note",
+        });
+        Assert.Contains("Hva koster den?", Drafts[0].Mime().HtmlBody);
+        Assert.Contains("> Hva koster den?", Drafts[0].Mime().TextBody);
+    }
+
+    [Fact]
+    public async Task A_formatted_email_that_cannot_be_shown_in_full_is_not_asked_about()
+    {
+        await using var session = await StartAsync();
+        var links = string.Concat(Enumerable.Range(1, 120).Select(i => $"<p><a href=\"https://example.com/a-long-address-for-link-number-{i}\">L{i}</a></p>"));
+        var draft = await HtmlDraftAsync(session, links);
+        Assert.Equal("too_long_to_show", await session.ErrorAsync("mail_send_draft", new { draftId = draft.GetProperty("draftId").GetString() }));
+        Assert.Empty(_asked);
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_formatted_email_starting_with_a_space_can_be_sent()
+    {
+        await using var session = await StartAsync();
+        var draft = await HtmlDraftAsync(session, "<body> Hello <b>Kari</b></body>");
+        Assert.Equal("accepted", Text(await SendAsync(session, draft.GetProperty("draftId").GetString()!), "outcome"));
     }
 
     [Fact]

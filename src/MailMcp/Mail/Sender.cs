@@ -63,6 +63,12 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             return (problem, null);
         }
 
+        // The text, links and pictures of a formatted email must all be in the question, or the user approves something unseen.
+        if (outgoing.Html is { } html && TextExtractor.ShowInvisible(HtmlMail.ToText(html, question: true), out _).Length > MaxTextShown)
+        {
+            throw new MailError("too_long_to_show", "This formatted email is too long to show in full in the question, so it cannot be sent from here. The draft is kept, and the user can send it in their mail program, or you can make a shorter one.");
+        }
+
         // Only now is it certain that the draft has this content.
         if (Earlier(grant.Account, entry, outgoing.ContentHash) is { } same)
         {
