@@ -35,6 +35,10 @@ public sealed record DraftRequest
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IncludeOriginalAttachments { get; init; }
+
+    /// <summary>A formatted email. The plain text is then made from it, and <see cref="Body"/> is empty.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Html { get; init; }
 }
 
 /// <summary>Builds the message of a draft. Nothing here talks to a mail server.</summary>
@@ -55,11 +59,12 @@ internal static partial class DraftText
     private static readonly HashSet<string> KnownWarnings =
     [
         IncludesHistory, LongOriginal, ManyParts, Forged, NewRecipients, OtherReplyAddress, BadAddresses,
-        LeftOut("#"), ProgramsLeftOut("#"), ImagesLeftOut("#"),
+        LeftOut("#"), ProgramsLeftOut("#"), ImagesLeftOut("#"), HtmlRemoved("#"),
     ];
 
     private static string LeftOut(string count) => $"The original has {count} attachments that are not in the draft.{ForAssistant}";
     internal static string ProgramsLeftOut(string count) => $"{count} attachments of the original are programs or scripts and were left out. Tell the user.";
+    internal static string HtmlRemoved(string count) => $"{count} parts of the HTML were removed or changed, because they could run code, hide text or load things from the internet. Check how the draft looks.";
     internal static string ImagesLeftOut(string count) => $"{count} images embedded in the text of the original were left out.";
 
     /// <summary>The warnings to show when asking about sending. They come back from a plain file, so anything else in it is ignored.</summary>
@@ -147,6 +152,24 @@ internal static partial class DraftText
             }
         }
 
+        string? html = null;
+        if (request.Html is { } given)
+        {
+            // The body is empty then, so it now holds only the quoted or forwarded original.
+            var earlier = body.Trim('\n');
+            html = HtmlMail.Clean(earlier.Length == 0 ? given : $"{given}\n<br><br>\n<div>{HtmlMail.Escape(earlier)}</div>", out var removed);
+            if (removed > 0)
+            {
+                warnings.Add(HtmlRemoved(removed.ToString(CultureInfo.InvariantCulture)));
+            }
+
+            body = HtmlMail.ToText(html, question: false);
+            if (html.Length > HtmlMail.MaxLength || (body.Length == 0 && request.Kind != DraftKind.Forward))
+            {
+                throw MailError.InvalidArgument($"html must have some text, and at most {HtmlMail.MaxLength} characters once cleaned.");
+            }
+        }
+
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         to = [.. to.Where(a => seen.Add(a.Address))];
         cc = [.. cc.Where(a => seen.Add(a.Address))];
@@ -161,7 +184,7 @@ internal static partial class DraftText
             MessageId = MimeUtils.GenerateMessageId(account.Address.Split('@')[^1]),
             Date = DateTimeOffset.Now,
             Subject = subject ?? "",
-            Body = WithFiles(new TextPart("plain") { Text = body, ContentTransferEncoding = ContentEncoding.QuotedPrintable }, files),
+            Body = BodyOf(body, html, files),
         };
         message.From.Add(new MailboxAddress(account.DisplayName ?? "", account.Address));
         message.To.AddRange(to);
@@ -182,7 +205,26 @@ internal static partial class DraftText
         return (message, warnings);
     }
 
-    internal static MimeEntity WithFiles(TextPart text, IReadOnlyList<DraftFile> files)
+    /// <summary>Plain text, with the same in HTML when it is formatted, and the files.</summary>
+    /// <param name="boundary">For the parts with HTML. Without it, the library chooses one.</param>
+    internal static MimeEntity BodyOf(string text, string? html, IReadOnlyList<DraftFile> files, string? boundary = null)
+    {
+        MimeEntity main = new TextPart("plain") { Text = text, ContentTransferEncoding = ContentEncoding.QuotedPrintable };
+        if (html is not null)
+        {
+            var both = new MultipartAlternative { main, new TextPart("html") { Text = HtmlMail.Document(html), ContentTransferEncoding = ContentEncoding.QuotedPrintable } };
+            if (boundary is not null)
+            {
+                both.Boundary = boundary + "-a";
+            }
+
+            main = both;
+        }
+
+        return WithFiles(main, files);
+    }
+
+    private static MimeEntity WithFiles(MimeEntity text, IReadOnlyList<DraftFile> files)
     {
         if (files.Count == 0)
         {

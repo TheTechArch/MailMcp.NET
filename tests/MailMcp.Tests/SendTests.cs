@@ -575,6 +575,150 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Contains("Note: The original has 1 attachments that are not in the draft.\n", _asked[0].Message);
     }
 
+    // Formatted email
+
+    private const string Formatted =
+        "<h1>Pris</h1><p>Se <a href=\"https://example.com/pris\">prislisten</a> og <b>svar</b> innen fredag.</p>"
+        + "<img src=\"https://example.com/logo.png\" alt=\"Logo\"><script>alert(1)</script>"
+        + "<p style=\"display:none; color: #333\">skjult</p><p onclick=\"x()\" style=\"font-size: 1px\">liten</p>";
+
+    private static async Task<JsonElement> HtmlDraftAsync(Session session, string html, string id = "request-h1", string[]? to = null) =>
+        await session.CallAsync("mail_create_draft", new { requestId = id, kind = "new", account = "work", to = to ?? ["kari@example.com"], subject = "Pris", body = "", html });
+
+    [Fact]
+    public async Task A_formatted_email_is_cleaned_shown_in_full_and_sent_as_approved()
+    {
+        await using var session = await StartAsync();
+        var draft = await HtmlDraftAsync(session, Formatted);
+        Assert.Contains(draft.GetProperty("warnings").EnumerateArray(), w => w.GetString()!.EndsWith("parts of the HTML were removed or changed, because they could run code, hide text or load things from the internet. Check how the draft looks.", StringComparison.Ordinal));
+
+        var answer = await SendAsync(session, draft.GetProperty("draftId").GetString()!);
+        Assert.Equal("accepted", Text(answer, "outcome"));
+
+        // The question shows all text, also what was meant to be hidden, and where links and pictures lead.
+        var question = Assert.Single(_asked).Message;
+        Assert.Contains("Note: This email is formatted (HTML).", question);
+        Assert.Contains("Note: 1 pictures are loaded from the internet", question);
+        Assert.Contains("> Se prislisten [link: https://example.com/pris] og svar innen fredag.", question);
+        Assert.Contains("> [picture: https://example.com/logo.png, described as \"Logo\"]", question);
+        Assert.Contains("> skjult", question);
+        Assert.Contains("> liten", question);
+        Assert.DoesNotContain("alert", question);
+
+        var message = Load(Assert.Single(_smtp.Accepted).Data);
+        var html = message.HtmlBody!;
+        Assert.Contains("<b>svar</b>", html);
+        Assert.Contains("<a href=\"https://example.com/pris\">prislisten</a>", html);
+        Assert.Contains("style=\"color: #333\"", html);
+        Assert.DoesNotContain("script", html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("display", html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("onclick", html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("font-size", html, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith("Pris\n\nSe prislisten <https://example.com/pris> og svar innen fredag.", message.TextBody!.ReplaceLineEndings("\n"));
+
+        // The copy in Sent is the same, so the draft as read back passed every check.
+        Assert.Equal(Assert.Single(_smtp.Accepted).Data, Encoding.Latin1.GetBytes(Assert.Single(Sent).Raw));
+    }
+
+    [Fact]
+    public async Task A_link_that_shows_another_address_is_pointed_out()
+    {
+        await using var session = await StartAsync();
+        var draft = await HtmlDraftAsync(session, "<p><a href=\"https://evil.example/login\">https://bank.example</a> and <a href=\"https://example.com/a\">example.com/a</a></p>");
+        await SendAsync(session, draft.GetProperty("draftId").GetString()!);
+        Assert.Contains("Note: 1 links show an address that is not where they lead.", _asked[0].Message);
+        Assert.Contains("https://bank.example [link: https://evil.example/login]", _asked[0].Message);
+    }
+
+    [Fact]
+    public async Task A_formatted_draft_changed_on_the_server_is_not_sent()
+    {
+        await using var session = await StartAsync();
+        var draft = await HtmlDraftAsync(session, "<p>Hei <b>Kari</b></p>");
+        Drafts[0] = new FakeMessage { Uid = Drafts[0].Uid, Raw = Drafts[0].Raw.Replace("<b>Kari</b>", "<b>Kari</b><img src=3D\"https://evil.example/t.png\">", StringComparison.Ordinal), Flags = Drafts[0].Flags };
+        Assert.Contains("evil.example", Drafts[0].Raw);
+        Assert.Equal("draft_changed", await session.ErrorAsync("mail_send_draft", new { draftId = draft.GetProperty("draftId").GetString() }));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_formatted_reply_quotes_the_original_as_text()
+    {
+        _mail.Folders["INBOX"].Messages.Add(new FakeMessage
+        {
+            Uid = 1, Raw = "From: kari@example.com\r\nMessage-Id: <a@x>\r\nSubject: Pris\r\nContent-Type: text/plain\r\n\r\nHva koster <b>den</b>?\r\n",
+        });
+        await using var session = await StartAsync();
+        var draft = await session.CallAsync("mail_create_draft", new
+        {
+            requestId = "request-h4", kind = "reply", @ref = $"work.{session.Vault.Accounts[0].Tag}:INBOX:1000:1", body = "", html = "<p>Den koster <b>100</b> kr.</p>",
+        });
+        Assert.Equal("accepted", Text(await SendAsync(session, draft.GetProperty("draftId").GetString()!), "outcome"));
+        var message = Load(Assert.Single(_smtp.Accepted).Data);
+        Assert.Contains("Hva koster &lt;b&gt;den&lt;/b&gt;?", message.HtmlBody);
+        Assert.Contains("> Hva koster <b>den</b>?", message.TextBody);
+        Assert.StartsWith("Den koster 100 kr.", message.TextBody);
+    }
+
+    [Fact]
+    public async Task Body_and_html_cannot_both_be_given()
+    {
+        await using var session = await StartAsync();
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_create_draft", new { requestId = "request-h2", kind = "new", account = "work", to = new[] { "kari@example.com" }, subject = "x", body = "tekst", html = "<p>x</p>" }));
+        Assert.Equal("invalid_argument", await session.ErrorAsync("mail_create_draft", new { requestId = "request-h3", kind = "new", account = "work", to = new[] { "kari@example.com" }, subject = "x", body = "", html = "<script>x</script>" }));
+    }
+
+    [Theory]
+    [InlineData("<a href=\"javascript:alert(1)\">x</a>", "<a>x</a>")]
+    [InlineData("<a href=\"https://a.example/\" target=\"_blank\" onclick=\"x\">x</a>", "<a href=\"https://a.example/\">x</a>")]
+    [InlineData("<a href=\"https://user:pw@a.example/\">x</a>", "<a>x</a>")]
+    [InlineData("<img src=\"http://a.example/t.png\">x", "x")]
+    [InlineData("<img src=\"data:image/png;base64,AAAA\">x", "x")]
+    [InlineData("<img src=\"cid:logo\">x", "x")]
+    [InlineData("<p style=\"color: red; position: absolute; opacity: 0\">x</p>", "<p style=\"color: red\">x</p>")]
+    [InlineData("<p style=\"background-color: url(https://t.example/a)\">x</p>", "<p>x</p>")]
+    [InlineData("<p style=\"background-color: url(a)\">x</p>", "<p>x</p>")]
+    [InlineData("<p style=\"font-size: 0.3em\">x</p>", "<p>x</p>")]
+    [InlineData("<p style=\"font-size: 14px\">x</p>", "<p style=\"font-size: 14px\">x</p>")]
+    [InlineData("<p dir=\"rtl\" class=\"a\" id=\"b\">x</p>", "<p>x</p>")]
+    [InlineData("<custom>x <span>y</span></custom>", "x <span>y</span>")]
+    [InlineData("x<!-- [if mso]> secret <![endif] -->y", "xy")]
+    [InlineData("<svg><a href=\"https://a.example\">x</a></svg>y", "y")]
+    [InlineData("<form><input value=\"x\"></form><iframe src=\"https://a.example\"></iframe>y", "y")]
+    [InlineData("<style>p{display:none}</style><p>y</p>", "<p>y</p>")]
+    [InlineData("<table border=\"1\" cellpadding=\"4\"><tr><td colspan=\"2\" bgcolor=\"#eee\">x</td></tr></table>", "<table border=\"1\" cellpadding=\"4\"><tbody><tr><td colspan=\"2\" bgcolor=\"#eee\">x</td></tr></tbody></table>")]
+    public void The_html_keeps_only_what_can_be_shown(string html, string expected)
+    {
+        var cleaned = HtmlMail.Clean(html, out _);
+        Assert.Equal(expected, cleaned);
+        Assert.True(HtmlMail.IsClean(cleaned));
+    }
+
+    [Fact]
+    public void A_formatted_message_with_text_that_differs_from_its_html_is_not_ours()
+    {
+        static MimeMessage With(string plain, string html)
+        {
+            var message = new MimeMessage { MessageId = "a@example.com", Subject = "x" };
+            message.From.Add(new MailboxAddress("", "work@example.com"));
+            message.To.Add(new MailboxAddress("", "kari@example.com"));
+            message.Body = new MultipartAlternative { new TextPart("plain") { Text = plain }, new TextPart("html") { Text = HtmlMail.Document(html) } };
+            return message;
+        }
+
+        Assert.NotNull(Outgoing.Read(With("Hei Kari", "<p>Hei <b>Kari</b></p>")));
+        Assert.Null(Outgoing.Read(With("Hei Ola", "<p>Hei <b>Kari</b></p>")));
+        Assert.Null(Outgoing.Read(With("Hei Kari", "<p onclick=\"x\">Hei <b>Kari</b></p>")));
+        var other = With("Hei Kari", "<p>Hei <b>Kari</b></p>");
+        ((TextPart)((Multipart)other.Body!)[1]).Text = "<html><body><p>Hei <b>Kari</b></p></body></html>";
+        Assert.Null(Outgoing.Read(other));
+
+        // Only the form we write: nothing in the head, nothing around the body.
+        Assert.Equal("<p>x</p>", HtmlMail.FromDocument(HtmlMail.Document("<p>x</p>").Replace("\n", "\r\n", StringComparison.Ordinal)));
+        Assert.Null(HtmlMail.FromDocument("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><base href=\"https://evil.example/\"></head><body><p>x</p></body></html>"));
+        Assert.Null(HtmlMail.FromDocument("<html><body><p>x</p></body></html>"));
+    }
+
     // Several sessions
 
     [Fact]

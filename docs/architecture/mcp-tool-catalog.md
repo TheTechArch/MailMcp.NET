@@ -175,7 +175,7 @@ Name pattern: `2026-12-11_4711-2_3f9a2c7d.pdf` (date, UID, part, digest of the c
 | | |
 |---|---|
 | Description for the AI | Create a draft in the user's Drafts folder: a new email, a reply, a reply to all, or a forward. This server does NOT send it. Use a new requestId for each new draft, and the same one when repeating a call. Tell the user which recipients the draft has. |
-| Input | `requestId` (8 to 64 characters, chosen by the assistant), `kind` (`new`, `reply`, `reply_all`, `forward`), `account` (for `new`), `ref` (for the others), `from?`, `to?[]`, `cc?[]`, `subject?`, `body` (plain text), `attachments?[]` (names in the outbox folder), `includeOriginalAttachments?` = false |
+| Input | `requestId` (8 to 64 characters, chosen by the assistant), `kind` (`new`, `reply`, `reply_all`, `forward`), `account` (for `new`), `ref` (for the others), `from?`, `to?[]`, `cc?[]`, `subject?`, `body` (plain text, empty when `html` is given), `html?` (formatted email, cleaned by the server; the plain text is made from it), `attachments?[]` (names in the outbox folder), `includeOriginalAttachments?` = false |
 | Output | `draftId`, `ref` or null, `account`, `from`, `savedTo` (folder), `repeated`, `warnings[]`, `untrusted { to, cc, subject, attachments }` (in replies these come from the sender) |
 | Side effects | Adds one message to Drafts, and so uploads its text and attachments to that account's provider. We report what we did, not `sent: false`: a few servers can be set to mail whatever is saved in a certain folder |
 | Repeated calls | Same `requestId` and content: returns the recorded outcome, also when the first answer never arrived. Same `requestId` with other content: `invalid_argument`. After `unknown_outcome` the server looks for the draft itself |
