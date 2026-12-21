@@ -338,7 +338,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         if (question.NewRecipient is not null)
         {
             // Not required, so that the user can say no without typing.
-            fields[AllowName] = new ElicitRequestParams.StringSchema { Title = "To allow the new recipient and send, type their address", MaxLength = 254 };
+            fields[AllowName] = new ElicitRequestParams.StringSchema { Title = "New recipient: type the address here to allow it and send", MaxLength = 254 };
         }
 
         throw new InputRequiredException(new Dictionary<string, InputRequest>

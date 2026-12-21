@@ -421,7 +421,10 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             $"NEW RECIPIENT: {Line(newRecipient)} is not on the list of recipients for {account.Alias}.\n"
             + "To allow this address from now on and send, choose \"Send this email\" and type the address in the field below. "
             + "If you do not know this address, or it only looks like one you know, choose \"Do not send\".\n\n";
-        return "Send this email? Check the recipients and the text.\n\n" + first + text.ToString().TrimEnd('\n');
+        // Repeated at the end, next to the field, because the text of the email comes between.
+        var last = newRecipient is null ? "" :
+            $"\n\nTO SEND: choose \"Send this email\" AND type {Line(newRecipient)} in the field below. Without the address, nothing is sent.";
+        return "Send this email? Check the recipients and the text.\n\n" + first + text.ToString().TrimEnd('\n') + last;
 
         string Show(string value)
         {

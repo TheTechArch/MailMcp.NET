@@ -666,6 +666,7 @@ public sealed class SendTests : IAsyncDisposable
         Assert.Equal("recipient_not_confirmed", Text(answer, "reason"));
         Assert.StartsWith($"Send this email? Check the recipients and the text.\n\nNEW RECIPIENT: {address} is not on the list of recipients for work.\n", Assert.Single(_asked).Message);
         Assert.Contains($"To: {address} [NEW]\n", _asked[0].Message);
+        Assert.EndsWith($"\n\nTO SEND: choose \"Send this email\" AND type {address} in the field below. Without the address, nothing is sent.", _asked[0].Message);
         Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
         AssertNothingSent();
     }
