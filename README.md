@@ -81,7 +81,9 @@ A new account can only be read. Allow more for each account, here one called `wo
 
 ### Sending
 
-`account allow work send` asks for the outgoing (SMTP) server, whether a copy should be saved in Sent, and who may be written to. Start with your own address only. Later you can change the list without starting a new session:
+`account allow work send` asks for the outgoing (SMTP) server, whether a copy should be saved in Sent, and who may be written to. Start with your own address only.
+
+When an email goes to one address that is not on the list yet, the question about sending says so and has a field for it. Type the address there to allow it from now on and send. Only one new address per email, and only exact addresses. You can also change the list in a terminal, without starting a new session:
 
 ```powershell
 .\artifacts\mailmcp\mailmcp.exe recipients add work kari@example.com

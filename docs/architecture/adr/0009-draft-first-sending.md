@@ -22,6 +22,7 @@ Status: Accepted · Date: 2026-12-14, updated 2026-12-15
 - Each question has a number in the list of sent emails, which all sessions share. Only the newest question about a draft can be answered with yes, and a no to any of them, also an old one, ends them all.
 - The list knows an email by its content as well as by its draft ID, because the list of drafts is a plain file.
 - One email at a time is handed over per account, and each attempt to sign in uses one method, so that a wrong password is tried once and not several times (another method only when the server says that it does not take the first).
+- One recipient who is not on the list can be allowed in the question itself: it is marked as new, and the user must type the address. A client or hook that accepts questions on its own does not type it, so the list still holds then. Only exact addresses, never domains, and never more than one new address in one email. The address is added to the list before the email is handed over, and stays there.
 - A copy in Sent is saved by us unless the user says that the mail host does it.
 - After sending, the draft is moved to Trash if that is allowed. Otherwise the answer says that it is still there.
 

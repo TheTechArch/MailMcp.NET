@@ -20,7 +20,8 @@ internal sealed record SendOutcome(
 
 /// <param name="Key">Handed to the client and back. It means nothing outside this process.</param>
 /// <param name="Hash">Of the exact message the user is asked about. For the tests; it is not handed out.</param>
-internal sealed record Question(string Key, string Text, string Hash);
+/// <param name="NewRecipient">Not on the list yet. The user allows it by typing it in the question.</param>
+internal sealed record Question(string Key, string Text, string Hash, string? NewRecipient = null);
 
 /// <summary>
 /// Sends a draft that this program made and nobody has changed, after the client has reported that the user approved
@@ -41,7 +42,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     /// <summary>What was asked. Kept here and not in the client, so that a changed or repeated answer finds nothing.</summary>
     private readonly ConcurrentDictionary<string, Pending> _pending = new();
 
-    private sealed record Pending(string AccountTag, string DraftId, string Hash, string ContentHash, DateTimeOffset Date, string Boundary, long AskedAt, string Question);
+    private sealed record Pending(string AccountTag, string DraftId, string Hash, string ContentHash, DateTimeOffset Date, string Boundary, long AskedAt, string Question, string? NewRecipient);
 
     /// <summary>Checks everything that can be checked before disturbing the user.</summary>
     public async Task<(SendOutcome? Outcome, Question? Question)> AskAsync(string draftId, CancellationToken ct)
@@ -55,7 +56,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         Submission.SenderAddress(grant.Account);
 
         var outgoing = await LoadAsync(grant, entry, ct);
-        if (Problem(grant.Account, entry, outgoing) is { } problem)
+        var newRecipient = NewRecipient(grant.Account, outgoing);
+        if (Problem(grant.Account, entry, outgoing, newRecipient) is { } problem)
         {
             return (problem, null);
         }
@@ -75,15 +77,16 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         // Earlier questions stay for as long as the program runs, so that a no to one of them always counts. A yes does
         // not: it is too late, or the list refuses it. The limit on questions keeps this small.
         var key = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
-        _pending[key] = new(grant.Account.Tag, draftId, hash, outgoing.ContentHash, date, boundary, _time.GetTimestamp(), question);
-        return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? []), hash));
+        _pending[key] = new(grant.Account.Tag, draftId, hash, outgoing.ContentHash, date, boundary, _time.GetTimestamp(), question, newRecipient);
+        return (null, new(key, Describe(grant.Account, outgoing, entry.Warnings ?? [], newRecipient), hash, newRecipient));
     }
 
     /// <summary>Not by the time of day, which can be changed.</summary>
     private bool IsLate(Pending pending) => _time.GetElapsedTime(pending.AskedAt) > ApprovalTime;
 
     /// <param name="approved">True: the user chose to send. False: said no. Null: closed the question, or it is unclear.</param>
-    public async Task<SendOutcome> AnswerAsync(string draftId, string key, bool? approved, CancellationToken ct)
+    /// <param name="typed">What the user typed to allow a new recipient.</param>
+    public async Task<SendOutcome> AnswerAsync(string draftId, string key, bool? approved, CancellationToken ct, string? typed = null)
     {
         // Taken out first, so that one answer works once, also when two arrive together.
         if (!_pending.TryRemove(key, out var pending) || pending.DraftId != draftId || (approved != false && IsLate(pending)))
@@ -123,9 +126,17 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
                 new("approval_cancelled", "The question was closed without an answer, or could not be shown. The draft is kept. The user can also send it in their mail program."));
         }
 
+        // A setting or a script can accept a question for the user, but it does not type the address.
+        var adding = pending.NewRecipient is { } asked && account.AllowedRecipients?.Allows(asked) != true ? asked : null;
+        if (adding is not null && !IsTyped(typed, adding))
+        {
+            return new(account.Alias, draftId, SendState.NotSent, new("recipient_not_confirmed",
+                "The user did not type the new recipient's address, or typed another one. Nothing was sent, and nobody was added to the list. The draft is kept. Ask the user whether to try again."));
+        }
+
         // Read again: it may have been changed or deleted while the user was reading the question.
         var outgoing = await LoadAsync(grant, entry, ct);
-        if (Problem(account, entry, outgoing) is { } problem)
+        if (Problem(account, entry, outgoing, adding) is { } problem)
         {
             return problem;
         }
@@ -134,6 +145,18 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
         if (hash != pending.Hash || account.Tag != pending.AccountTag)
         {
             throw Changed(null);
+        }
+
+        if (adding is not null)
+        {
+            // Saved before sending, as the user asked. Afterwards the account is read again, so that the checks see the change.
+            gate.AllowRecipient(account, adding);
+            (grant, entry) = Own(draftId);
+            account = grant.Account;
+            if (account.Tag != pending.AccountTag || Problem(account, entry, outgoing) is { } after)
+            {
+                throw Changed(null);
+            }
         }
 
         SubmissionResult result;
@@ -191,11 +214,33 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             : new(account.Alias, entry.DraftId, SendState.Unknown, new("unknown_outcome",
                 "An earlier attempt may have sent this email. It is not sent again. Ask the user to look in Sent, or to ask the recipient."), entry.MessageId, Repeated: true);
 
+    private static bool IsTyped(string? typed, string address)
+    {
+        try
+        {
+            return typed is not null && DraftText.IsUsable(typed.Trim()) && SameAddress(typed.Trim(), address);
+        }
+        catch (Exception e) when (e is ParseException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>A domain with other letters than a-z comes back from a saved draft in its encoded form.</summary>
     private static bool SameAddress(string a, string b) =>
         new MailboxAddress("", a).GetAddress(idnEncode: true).Equals(new MailboxAddress("", b).GetAddress(idnEncode: true), StringComparison.OrdinalIgnoreCase);
 
-    private static SendOutcome? Problem(Account account, JournalEntry entry, Outgoing outgoing)
+    /// <summary>
+    /// One recipient that is not on the list may be allowed in the question, and only as an exact address. More than one
+    /// new address at once is more than a user checks carefully.
+    /// </summary>
+    internal static string? NewRecipient(Account account, Outgoing outgoing) =>
+        outgoing.Recipients.Select(r => r.Address).Where(a => account.AllowedRecipients?.Allows(a) != true).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            is [var single] && !single.StartsWith('@') && Cli.AccountCommands.RecipientProblem(single) is null && single.All(c => c > ' ' && c < 127)
+            ? single : null;
+
+    /// <param name="alsoAllowed">The new recipient the user is asked about.</param>
+    private static SendOutcome? Problem(Account account, JournalEntry entry, Outgoing outgoing, string? alsoAllowed = null)
     {
         if (outgoing.ContentHash != entry.ContentHash || !SameAddress(outgoing.From.Address, account.Address))
         {
@@ -208,11 +253,18 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             throw new MailError("too_many_recipients", $"An email can be sent to at most {SendLog.MaxRecipients} recipients from here. The draft is kept, and the user can send it in their mail program.");
         }
 
-        var refused = recipients.Select(r => r.Address).Where(a => account.AllowedRecipients?.Allows(a) != true).ToList();
+        var refused = recipients.Select(r => r.Address)
+            .Where(a => account.AllowedRecipients?.Allows(a) != true && !(alsoAllowed is not null && SameAddress(a, alsoAllowed))).ToList();
         return refused.Count == 0 ? null : new(account.Alias, entry.DraftId, SendState.NotSent, new("recipient_not_allowed",
-            $"The user has not allowed sending to these recipients. Show the user the addresses and let them check them. They can allow one in a terminal with: mailmcp recipients add {account.Alias} <address>. They can also send the draft in their mail program."),
+            $"The user has not allowed sending to these recipients, and only one new recipient at a time can be allowed when sending. Show the user the addresses and let them check them. The user can send a draft with one new recipient and allow it in the question, or allow them in a terminal with: {Command(account)} <address>. They can also send the draft in their mail program."),
             Refused: refused);
     }
+
+    /// <summary>With the whole path, because the program is seldom on the PATH.</summary>
+    private static string Command(Account account) =>
+        Environment.ProcessPath is { } path && Path.GetFileName(path).Equals("mailmcp.exe", StringComparison.OrdinalIgnoreCase)
+            ? $"& \"{path}\" recipients add {account.Alias}"
+            : $"mailmcp recipients add {account.Alias}";
 
     private async Task<Outgoing> LoadAsync(Grant grant, JournalEntry entry, CancellationToken ct)
     {
@@ -318,18 +370,18 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
     /// Written here and not by the assistant (SEC-18). The address comes before the name, because a name can look like
     /// another address. Each line of the text is marked, so that it cannot pass for one of ours.
     /// </summary>
-    internal static string Describe(Account account, Outgoing mail, IReadOnlyList<string> warnings)
+    internal static string Describe(Account account, Outgoing mail, IReadOnlyList<string> warnings, string? newRecipient = null)
     {
         var hidden = 0;
         var text = new StringBuilder();
         foreach (var to in mail.To)
         {
-            text.Append("To: ").Append(Person(to)).Append('\n');
+            text.Append("To: ").Append(Person(to)).Append(New(to)).Append('\n');
         }
 
         foreach (var cc in mail.Cc)
         {
-            text.Append("Cc: ").Append(Person(cc)).Append('\n');
+            text.Append("Cc: ").Append(Person(cc)).Append(New(cc)).Append('\n');
         }
 
         text.Append("From: ").Append(Person(mail.From)).Append('\n');
@@ -365,7 +417,11 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             text.Append("> ").Append(line).Append('\n');
         }
 
-        return "Send this email? Check the recipients and the text.\n\n" + text.ToString().TrimEnd('\n');
+        var first = newRecipient is null ? "" :
+            $"NEW RECIPIENT: {Line(newRecipient)} is not on the list of recipients for {account.Alias}.\n"
+            + "To allow this address from now on and send, choose \"Send this email\" and type the address in the field below. "
+            + "If you do not know this address, or it only looks like one you know, choose \"Do not send\".\n\n";
+        return "Send this email? Check the recipients and the text.\n\n" + first + text.ToString().TrimEnd('\n');
 
         string Show(string value)
         {
@@ -376,6 +432,8 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         // Never cut: the end of a file name says what kind of file it is.
         string Line(string value) => Show(value).ReplaceLineEndings(" ").Replace('\t', ' ').Trim();
+
+        string New(MailboxAddress person) => newRecipient is not null && SameAddress(person.Address, newRecipient) ? " [NEW]" : "";
 
         string Person(MailboxAddress person) =>
             string.IsNullOrWhiteSpace(person.Name) ? person.Address : $"{person.Address} (named \"{Line(person.Name)}\")";

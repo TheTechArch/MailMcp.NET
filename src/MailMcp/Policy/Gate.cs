@@ -66,6 +66,16 @@ public sealed class Gate(IVault vault, string? onlyAccount = null)
         return grant.Account.Tag == reference.Tag ? grant : throw MailError.Stale();
     }
 
+    /// <summary>
+    /// The user typed this address in the question about sending. Only for the account that was asked about, and only
+    /// while it may still send.
+    /// </summary>
+    internal void AllowRecipient(Account account, string address) => vault.Update(accounts =>
+        accounts.Any(a => a.Tag == account.Tag && a.Capabilities.HasFlag(Capability.Send))
+            ? [.. accounts.Select(a => a.Tag != account.Tag || a.AllowedRecipients?.Allows(address) == true ? a
+                : a with { AllowedRecipients = [.. a.AllowedRecipients ?? [], address.ToLowerInvariant()] })]
+            : throw MailError.Stale());
+
     /// <summary>Only the command line asks for this, to test settings that are not saved yet.</summary>
     internal static Grant ForConnectionTest(Account account) => new(account);
 

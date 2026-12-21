@@ -58,8 +58,15 @@ public sealed class SendTests : IAsyncDisposable
 
     private void Begin(string tag, string draft) => Log().Begin(tag, draft, null, _clock.GetUtcNow(), Log().Ask(tag, draft, null, _clock.GetUtcNow()));
 
-    private static ElicitResult Accept(string decision) =>
-        new() { Action = "accept", Content = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) } };
+    private static ElicitResult Accept(string decision, string? typed = null) => new()
+    {
+        Action = "accept",
+        Content = typed is null
+            ? new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) }
+            : new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision), ["newRecipient"] = JsonSerializer.SerializeToElement(typed) },
+    };
+
+    private RecipientList Allowed(Session session) => session.Vault.Load().Accounts[0].AllowedRecipients!;
 
     private Account Account(string[]? allowed = null, Capability extra = Capability.None) => Session.AccountFor(_mail) with
     {
@@ -655,10 +662,100 @@ public sealed class SendTests : IAsyncDisposable
             return;
         }
 
+        // The user is asked, but a question that is only accepted, as a setting or a script can do, sends nothing.
+        Assert.Equal("recipient_not_confirmed", Text(answer, "reason"));
+        Assert.StartsWith($"Send this email? Check the recipients and the text.\n\nNEW RECIPIENT: {address} is not on the list of recipients for work.\n", Assert.Single(_asked).Message);
+        Assert.Contains($"To: {address} [NEW]\n", _asked[0].Message);
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task The_user_can_allow_a_new_recipient_by_typing_the_address()
+    {
+        _answer = _ => Accept("Send this email", "  PER@Example.com ");
+        await using var session = await StartAsync();
+        var answer = await SendAsync(session, await DraftAsync(session, to: ["per@example.com"], cc: ["kari@example.com"]));
+
+        Assert.Equal("accepted", Text(answer, "outcome"));
+        Assert.Equal(["per@example.com", "kari@example.com"], Assert.Single(_smtp.Accepted).To);
+        Assert.Equal(["kari@example.com", "@example.org", "per@example.com"], Allowed(session));
+        var schema = Assert.Single(_asked).RequestedSchema!;
+        Assert.IsType<ElicitRequestParams.StringSchema>(schema.Properties["newRecipient"]);
+        Assert.Equal(["decision"], schema.Required!);
+        Assert.Contains("Cc: kari@example.com\n", _asked[0].Message);
+
+        // From now on it is an ordinary recipient.
+        _asked.Clear();
+        Assert.Equal("accepted", Text(await SendAsync(session, await DraftAsync(session, id: "request-2", to: ["per@example.com"])), "outcome"));
+        Assert.False(Assert.Single(_asked).RequestedSchema!.Properties.ContainsKey("newRecipient"));
+    }
+
+    [Theory]
+    [InlineData("per@example.net")]
+    [InlineData("per@examp1e.com")]
+    [InlineData("")]
+    [InlineData("<> \"")]
+    [InlineData("per@example.com, kari@example.com")]
+    public async Task Another_address_typed_allows_nothing(string typed)
+    {
+        _answer = _ => Accept("Send this email", typed);
+        await using var session = await StartAsync();
+        Assert.Equal("recipient_not_confirmed", Text(await SendAsync(session, await DraftAsync(session, to: ["per@example.com"])), "reason"));
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_no_with_the_address_typed_allows_nothing()
+    {
+        _answer = _ => Accept("Do not send", "per@example.com");
+        await using var session = await StartAsync();
+        Assert.Equal("approval_declined", Text(await SendAsync(session, await DraftAsync(session, to: ["per@example.com"])), "reason"));
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task Only_one_new_recipient_can_be_allowed_at_a_time()
+    {
+        await using var session = await StartAsync();
+        var answer = await SendAsync(session, await DraftAsync(session, to: ["per@example.com", "ola@example.com"]));
         Assert.Equal("recipient_not_allowed", Text(answer, "reason"));
-        Assert.Equal([address], answer.GetProperty("untrusted").GetProperty("notAllowed").EnumerateArray().Select(a => a.GetString()!));
+        Assert.Equal(["per@example.com", "ola@example.com"], answer.GetProperty("untrusted").GetProperty("notAllowed").EnumerateArray().Select(a => a.GetString()!));
+        Assert.Contains("recipients add work <address>", Text(answer, "nextStep"));
         Assert.Empty(_asked);
         AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_recipient_is_not_added_when_sending_was_switched_off_meanwhile()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, to: ["per@example.com"]);
+        _answer = _ =>
+        {
+            session.Vault.Update(all => [all[0] with { Capabilities = all[0].Capabilities & ~Capability.Send }]);
+            return Accept("Send this email", "per@example.com");
+        };
+        Assert.Equal("not_permitted", await session.ErrorAsync("mail_send_draft", new { draftId = id }));
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task The_list_takes_a_new_recipient_only_while_the_account_may_send()
+    {
+        await using var session = await StartAsync();
+        var gate = new Gate(session.Vault);
+        var account = session.Vault.Load().Accounts[0];
+        gate.AllowRecipient(account, "Per@Example.com");
+        gate.AllowRecipient(account, "per@example.com");
+        Assert.Equal(["kari@example.com", "@example.org", "per@example.com"], Allowed(session));
+
+        session.Vault.Update(all => [all[0] with { Capabilities = all[0].Capabilities & ~Capability.Send }]);
+        Assert.Throws<MailError>(() => gate.AllowRecipient(account, "ola@example.com"));
+        Assert.Equal(3, Allowed(session).Count);
     }
 
     [Fact]
@@ -666,7 +763,7 @@ public sealed class SendTests : IAsyncDisposable
     {
         await using var session = await StartAsync(Account(allowed: []));
         var id = await DraftAsync(session);
-        Assert.Equal("recipient_not_allowed", Text(await SendAsync(session, id), "reason"));
+        Assert.Equal("recipient_not_confirmed", Text(await SendAsync(session, id), "reason"));
 
         session.Vault.Update(all => [all[0] with { AllowedRecipients = ["kari@example.com"] }]);
         _answer = _ =>
