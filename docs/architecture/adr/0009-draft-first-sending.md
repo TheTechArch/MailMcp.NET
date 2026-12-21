@@ -19,6 +19,7 @@ Status: Accepted · Date: 2026-12-14, updated 2026-12-15
 - The state that goes through the client is only a random key. What was asked (draft, hash of the final message, account, expiry) stays in the server process, so an altered, repeated or late answer finds nothing. This replaces the keyed hash first planned. An approval does not survive a restart.
 - The approved hash covers the message with its From, To and Cc. The recipients given to the server are read from those same fields, and the sender is the account, which From must match.
 - The final message is built from the checked fields of the draft, not copied from it, so nothing that a server or program added is sent.
+- A formatted draft is sent only if its HTML is exactly what the cleaner makes and its plain text exactly what is made from that HTML. The question shows the text of the HTML with every link and picture address, not a rendering of it.
 - Each question has a number in the list of sent emails, which all sessions share. Only the newest question about a draft can be answered with yes, and a no to any of them, also an old one, ends them all.
 - The list knows an email by its content as well as by its draft ID, because the list of drafts is a plain file.
 - One email at a time is handed over per account, and each attempt to sign in uses one method, so that a wrong password is tried once and not several times (another method only when the server says that it does not take the first).

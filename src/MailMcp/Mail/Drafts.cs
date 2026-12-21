@@ -97,7 +97,9 @@ public sealed class Drafts(Gate gate, Connections connections, Reader reader, At
 
         var (message, built) = DraftText.Build(account, request, original, files);
         IReadOnlyList<string> warnings = [.. built, .. leftOut];
-        var contentHash = Outgoing.HashOf(message);
+        // A draft that could not be read back as ours could never be sent from here.
+        var contentHash = Outgoing.HashOf(message)
+            ?? throw MailError.InvalidArgument("This draft cannot be saved in a form that can be sent later. Write the HTML more simply, or use plain text.");
 
         var appending = false;
         try

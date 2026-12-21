@@ -18,6 +18,10 @@ internal sealed record Outgoing
     public required string? InReplyTo { get; init; }
     public required IReadOnlyList<string> References { get; init; }
     public required string Text { get; init; }
+
+    /// <summary>The contents of the body of the HTML part, cleaned. Null for plain text. <see cref="Text"/> is made from it.</summary>
+    public string? Html { get; init; }
+
     public required IReadOnlyList<DraftFile> Files { get; init; }
 
     public IReadOnlyList<MailboxAddress> Recipients => [.. To, .. Cc];
@@ -39,15 +43,11 @@ internal sealed record Outgoing
             return null;
         }
 
-        TextPart text;
+        var main = message.Body;
         List<DraftFile> files = [];
-        if (message.Body is TextPart only)
+        if (message.Body is Multipart { ContentType.MediaSubtype: "mixed", Count: > 1 } all)
         {
-            text = only;
-        }
-        else if (message.Body is Multipart { ContentType.MediaSubtype: "mixed", Count: > 1 } all && all[0] is TextPart first)
-        {
-            text = first;
+            main = all[0];
             foreach (var entity in all.Skip(1))
             {
                 if (entity is not MimePart { Content: { } content, IsAttachment: true } part)
@@ -60,6 +60,23 @@ internal sealed record Outgoing
                 files.Add(new DraftFile(part.FileName ?? "", part.ContentType.MimeType, bytes.ToArray(), false, part.ContentType.Charset));
             }
         }
+
+        TextPart text;
+        string? html = null;
+        if (main is TextPart only)
+        {
+            text = only;
+        }
+
+        // Formatted: the HTML must be exactly as we clean it, and the text exactly what we make from it.
+        else if (main is Multipart { ContentType.MediaSubtype: "alternative", Count: 2 } both && both[0] is TextPart plain
+            && both[1] is TextPart { IsHtml: true, IsAttachment: false } formatted && HtmlMail.FromDocument(formatted.Text) is { } inner
+            && inner.Length <= HtmlMail.MaxLength && HtmlMail.IsClean(inner)
+            && plain.Text.ReplaceLineEndings("\n").TrimEnd('\n') == HtmlMail.ToText(inner, question: false))
+        {
+            text = plain;
+            html = inner;
+        }
         else
         {
             return null;
@@ -70,7 +87,7 @@ internal sealed record Outgoing
         {
             From = Plain(from), To = [.. message.To.Mailboxes.Select(Plain)], Cc = [.. message.Cc.Mailboxes.Select(Plain)], Subject = message.Subject ?? "",
             MessageId = message.MessageId, InReplyTo = message.InReplyTo, References = [.. message.References],
-            Text = text.Text.ReplaceLineEndings("\n").TrimEnd('\n'), Files = files,
+            Text = text.Text.ReplaceLineEndings("\n").TrimEnd('\n'), Html = html, Files = files,
         };
     }
 
@@ -92,7 +109,7 @@ internal sealed record Outgoing
     /// </summary>
     public (MimeMessage Message, string Hash, int Size) Build(DateTimeOffset date, string boundary)
     {
-        var body = DraftText.WithFiles(new TextPart("plain") { Text = Text + "\n", ContentTransferEncoding = ContentEncoding.QuotedPrintable }, Files);
+        var body = DraftText.BodyOf(Text + "\n", Html, Files, boundary);
         if (body is Multipart parts)
         {
             parts.Boundary = boundary;
@@ -115,11 +132,14 @@ internal sealed record Outgoing
     private string Hash()
     {
         static string[] People(IEnumerable<MailboxAddress> people) => [.. people.SelectMany(p => new[] { p.Name ?? "", p.Address })];
-        return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        var plain = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
             From = People([From]), To = People(To), Cc = People(Cc), Subject, MessageId, InReplyTo, References, Text,
             Files = Files.Select(f => new { f.Name, f.Type, f.Charset, Content = Convert.ToHexStringLower(SHA256.HashData(f.Content)) }),
         })));
+
+        // Drafts of plain text keep the hash they were saved with.
+        return Html is null ? plain : Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { plain, Html })));
     }
 
     private static FormatOptions CreateFormat()

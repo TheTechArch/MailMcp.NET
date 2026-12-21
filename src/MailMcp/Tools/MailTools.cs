@@ -238,7 +238,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
     public async Task<CallToolResult> CreateDraft(
         [Description("Your own name for this draft: 8 to 64 letters, digits, - or _")] string requestId,
         [Description("new, reply, reply_all or forward")] string kind,
-        [Description("Plain text. May be empty for forward. A signature is not added")] string body,
+        [Description("Plain text. Leave empty when you give html. May be empty for forward. A signature is not added")] string body,
         [Description("Account name. For new only")] string? account = null,
         [Description("The email to answer or forward, copied exactly from a search. Not for new")] string? @ref = null,
         [Description("Recipients. In a reply, these are added to the ones it already has")] string[]? to = null,
@@ -247,6 +247,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         [Description("Put the original text below, as mail programs do")] bool quoteOriginal = true,
         [Description("Names of files to attach, such as prices.pdf. They must be in the folder shown as attachFrom by mail_list_accounts")] string[]? attachments = null,
         [Description("For forward: also send on the attachments of the original")] bool includeOriginalAttachments = false,
+        [Description("Only when the user wants a formatted email: its HTML, instead of body. Inline styles, tables and pictures from https addresses are kept; scripts, forms, style blocks, styles that hide or move text, and other addresses are removed. The plain-text version is made from it")] string? html = null,
         CancellationToken ct = default)
     {
         DraftKind? parsed = kind switch { "new" => DraftKind.New, "reply" => DraftKind.Reply, "reply_all" => DraftKind.ReplyAll, "forward" => DraftKind.Forward, _ => null };
@@ -275,7 +276,12 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             throw MailError.InvalidArgument($"attachments must be at most {Outbox.MaxFiles} file names.");
         }
 
-        if (body is null || (string.IsNullOrWhiteSpace(body) && draftKind != DraftKind.Forward) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
+        if (html is not null && (!string.IsNullOrEmpty(body) || html.Length > HtmlMail.MaxLength || html.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))))
+        {
+            throw MailError.InvalidArgument($"With html, leave body empty. html must have at most {HtmlMail.MaxLength} characters.");
+        }
+
+        if (body is null || (string.IsNullOrWhiteSpace(body) && draftKind != DraftKind.Forward && html is null) || body.Length > 100_000 || body.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
         {
             throw MailError.InvalidArgument("body must be plain text of at most 100000 characters.");
         }
@@ -285,7 +291,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         {
             RequestId = requestId, Kind = draftKind, Account = account, Ref = @ref is null ? null : MessageRef.Parse(@ref),
             To = to ?? [], Cc = cc ?? [], Subject = Term(subject, nameof(subject)), Body = body, QuoteOriginal = quoteOriginal,
-            Attachments = attachments is { Length: > 0 } ? attachments : null, IncludeOriginalAttachments = includeOriginalAttachments,
+            Attachments = attachments is { Length: > 0 } ? attachments : null, IncludeOriginalAttachments = includeOriginalAttachments, Html = html,
         }, ct);
 
         // Addresses are never shortened. Names give way, and in the end only the number of files is left.

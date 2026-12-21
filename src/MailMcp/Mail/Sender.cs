@@ -63,6 +63,12 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             return (problem, null);
         }
 
+        // The text, links and pictures of a formatted email must all be in the question, or the user approves something unseen.
+        if (outgoing.Html is { } html && TextExtractor.ShowInvisible(HtmlMail.ToText(html, question: true), out _).Length > MaxTextShown)
+        {
+            throw new MailError("too_long_to_show", "This formatted email is too long to show in full in the question, so it cannot be sent from here. The draft is kept, and the user can send it in their mail program, or you can make a shorter one.");
+        }
+
         // Only now is it certain that the draft has this content.
         if (Earlier(grant.Account, entry, outgoing.ContentHash) is { } same)
         {
@@ -414,7 +420,21 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             text.Append("Note: ").Append(warning).Append('\n');
         }
 
-        var body = Show(mail.Text);
+        if (mail.Html is { } html)
+        {
+            text.Append("Note: This email is formatted (HTML). All of its text is shown below, also text that may be styled to be hard to see, with the address of every link and picture.\n");
+            if (HtmlMail.MisleadingLinks(html) is > 0 and var misleading)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"Note: {misleading} links show an address that is not where they lead. Compare each with its [link: ...].\n");
+            }
+
+            if (HtmlMail.Images(html).Count is > 0 and var pictures)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"Note: {pictures} pictures are loaded from the internet when the email is opened, so their owner can see when it is read.\n");
+            }
+        }
+
+        var body = Show(mail.Html is null ? mail.Text : HtmlMail.ToText(mail.Html, question: true));
         if (hidden > 0)
         {
             text.Append("Note: This email has characters that cannot be seen and may change how the text reads. They are shown here as [U+...].\n");
