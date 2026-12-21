@@ -23,6 +23,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
     private const int MaxRecipientsListed = 30;
     private const string ApprovalName = "approval";
     private const string DecisionName = "decision";
+    private const string AllowName = "newRecipient";
 
     private readonly Search _search = new(gate, connections);
     private readonly Reader _reader = new(gate, connections);
@@ -300,7 +301,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         return Answer.Json(Describe(outcome, 0, 0));
     }
 
-    [Description("Ask the user to approve sending a draft you made with mail_create_draft, and send it if they do. Only when the user asked to send it. The question shows the recipients and the text. Outcome accepted means that the mail server took it, not that it has arrived. After unknown, never make a new draft of the same email unless the user says it was not sent.")]
+    [Description("Ask the user to approve sending a draft you made with mail_create_draft, and send it if they do. Only when the user asked to send it. The question shows the recipients and the text. If one recipient is not on the list, the user can allow it there by typing the address; never type it for them. Outcome accepted means that the mail server took it, not that it has arrived. After unknown, never make a new draft of the same email unless the user says it was not sent.")]
     public async Task<CallToolResult> SendDraft(
         McpServer server, RequestContext<CallToolRequestParams> context,
         [Description("draftId from mail_create_draft")] string draftId,
@@ -315,7 +316,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         {
             var answer = context.Params.InputResponses?.TryGetValue(ApprovalName, out var given) == true
                 ? given.Deserialize(InputResponse.ElicitResultJsonTypeInfo) : null;
-            return Answer.Json(Describe(await _sender.AnswerAsync(draftId, key, Choice(answer), ct)));
+            return Answer.Json(Describe(await _sender.AnswerAsync(draftId, key, Choice(answer), ct, Typed(answer))));
         }
 
         if (server.ClientCapabilities?.Elicitation?.Form is null)
@@ -329,20 +330,23 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             return Answer.Json(Describe(outcome!));
         }
 
+        // A required choice without a default, because some clients accept a form without fields by themselves.
+        var fields = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition>
+        {
+            [DecisionName] = new ElicitRequestParams.UntitledSingleSelectEnumSchema { Title = "Decision", Enum = [Sender.Refuse, Sender.Approve] },
+        };
+        if (question.NewRecipient is not null)
+        {
+            // Not required, so that the user can say no without typing.
+            fields[AllowName] = new ElicitRequestParams.StringSchema { Title = "New recipient: type the address here to allow it and send", MaxLength = 254 };
+        }
+
         throw new InputRequiredException(new Dictionary<string, InputRequest>
         {
             [ApprovalName] = InputRequest.ForElicitation(new ElicitRequestParams
             {
                 Message = question.Text,
-                RequestedSchema = new()
-                {
-                    // A required choice without a default, because some clients accept a form without fields by themselves.
-                    Properties = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition>
-                    {
-                        [DecisionName] = new ElicitRequestParams.UntitledSingleSelectEnumSchema { Title = "Decision", Enum = [Sender.Refuse, Sender.Approve] },
-                    },
-                    Required = [DecisionName],
-                },
+                RequestedSchema = new() { Properties = fields, Required = [DecisionName] },
             }),
         }, question.Key);
     }
@@ -359,6 +363,10 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
             ? choice.GetString() switch { Sender.Approve => true, Sender.Refuse => false, _ => null }
             : null;
     }
+
+    private static string? Typed(ElicitResult? answer) =>
+        answer?.Action == "accept" && answer.Content?.TryGetValue(AllowName, out var typed) == true && typed.ValueKind == JsonValueKind.String
+            ? typed.GetString() : null;
 
     private static object Describe(SendOutcome outcome) => new
     {
@@ -377,6 +385,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         messageId = outcome.MessageId,
         sentCopy = outcome.SentCopy,
         draft = outcome.Draft,
+        recipientAdded = outcome.Added,
         untrusted = outcome.Refused is null ? null : new { notAllowed = outcome.Refused },
     };
 

@@ -99,6 +99,16 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
     /// <summary>Must succeed before the mail server is contacted. From then on the draft counts as possibly sent.</summary>
     public void Begin(string accountTag, string draftId, string? content, DateTimeOffset created, string question) => Change(data =>
     {
+        DemandCurrent(data, accountTag, draftId, content, created, question);
+        return [.. data.Entries, new(accountTag, draftId, SendState.Sending, _time.GetUtcNow(), content, question)];
+    });
+
+    /// <summary>The same checks as <see cref="Begin"/>, without noting anything. For what must happen just before.</summary>
+    public void DemandCurrent(string accountTag, string draftId, string? content, DateTimeOffset created, string question) =>
+        DemandCurrent(Read(), accountTag, draftId, content, created, question);
+
+    private void DemandCurrent(SendLogData data, string accountTag, string draftId, string? content, DateTimeOffset created, string question)
+    {
         Demand(data, accountTag, draftId, content, created);
 
         // By order and not by time, so that a changed clock makes no difference.
@@ -108,10 +118,11 @@ public sealed class SendLog(string folder, IGenerationStore generations, TimePro
             throw new MailError("approval_declined", "The user said no to sending this draft in another session, so it was not sent. Do not ask again. Ask the user in the conversation what they want changed.");
         }
 
-        return last?.Question != question
-            ? throw new MailError("approval_expired", "The user has been asked about this draft again in another session, so this answer does not count and nothing was sent because of it.")
-            : [.. data.Entries, new(accountTag, draftId, SendState.Sending, _time.GetUtcNow(), content, question)];
-    });
+        if (last?.Question != question)
+        {
+            throw new MailError("approval_expired", "The user has been asked about this draft again in another session, so this answer does not count and nothing was sent because of it.");
+        }
+    }
 
     public void Finish(string accountTag, string draftId, SendState state) => Change(data =>
         [.. data.Entries.Select(e => e.AccountTag != accountTag || e.DraftId != draftId || e.State != SendState.Sending ? e
