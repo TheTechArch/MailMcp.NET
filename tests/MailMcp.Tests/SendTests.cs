@@ -593,6 +593,30 @@ public sealed class SendTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task An_old_question_cannot_add_a_recipient()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, to: ["per@example.com"]);
+        var (a, b, c) = (NewSender(session), NewSender(session), NewSender(session));
+        var ct = TestContext.Current.CancellationToken;
+
+        // Declined in one session, answered in another.
+        var first = (await a.AskAsync(id, ct)).Question!.Key;
+        var second = (await b.AskAsync(id, ct)).Question!.Key;
+        Assert.Equal("approval_declined", (await b.AnswerAsync(id, second, false, ct)).Reason!.Code);
+        Assert.Equal("approval_declined", (await Assert.ThrowsAsync<MailError>(() => a.AnswerAsync(id, first, true, ct, "per@example.com"))).Code);
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+
+        // Asked again in another session.
+        var other = await DraftAsync(session, id: "request-2", to: ["per@example.com"]);
+        var older = (await a.AskAsync(other, ct)).Question!.Key;
+        await c.AskAsync(other, ct);
+        Assert.Equal("approval_expired", (await Assert.ThrowsAsync<MailError>(() => a.AnswerAsync(other, older, true, ct, "per@example.com"))).Code);
+        Assert.Equal(["kari@example.com", "@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
     public async Task Only_the_newest_question_counts_and_a_late_no_tells_that_the_email_is_gone()
     {
         await using var session = await StartAsync();
@@ -679,6 +703,7 @@ public sealed class SendTests : IAsyncDisposable
         var answer = await SendAsync(session, await DraftAsync(session, to: ["per@example.com"], cc: ["kari@example.com"]));
 
         Assert.Equal("accepted", Text(answer, "outcome"));
+        Assert.Equal("per@example.com", Text(answer, "recipientAdded"));
         Assert.Equal(["per@example.com", "kari@example.com"], Assert.Single(_smtp.Accepted).To);
         Assert.Equal(["kari@example.com", "@example.org", "per@example.com"], Allowed(session));
         var schema = Assert.Single(_asked).RequestedSchema!;
@@ -718,6 +743,74 @@ public sealed class SendTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_recipient_that_the_server_refuses_stays_allowed_and_the_answer_says_so()
+    {
+        _smtp.RefuseRecipient = "per@example.com";
+        _answer = _ => Accept("Send this email", "per@example.com");
+        await using var session = await StartAsync();
+        var answer = await SendAsync(session, await DraftAsync(session, to: ["per@example.com"]));
+        Assert.Equal("recipient_refused", Text(answer, "reason"));
+        Assert.Equal("per@example.com", Text(answer, "recipientAdded"));
+        Assert.Contains("per@example.com", Allowed(session));
+    }
+
+    [Fact]
+    public async Task The_address_must_be_typed_also_when_it_was_allowed_elsewhere_meanwhile()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, to: ["per@example.com"]);
+        _answer = _ =>
+        {
+            session.Vault.Update(all => [all[0] with { AllowedRecipients = [.. all[0].AllowedRecipients!, "@example.com"] }]);
+            return Accept("Send this email");
+        };
+        Assert.Equal("recipient_not_confirmed", Text(await SendAsync(session, id), "reason"));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_new_recipient_is_not_added_when_another_one_was_taken_off_the_list_meanwhile()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, to: ["per@example.com"], cc: ["kari@example.com"]);
+        _answer = _ =>
+        {
+            session.Vault.Update(all => [all[0] with { AllowedRecipients = ["@example.org"] }]);
+            return Accept("Send this email", "per@example.com");
+        };
+        var answer = await SendAsync(session, id);
+        Assert.Equal("recipient_not_allowed", Text(answer, "reason"));
+        Assert.Equal(["kari@example.com"], answer.GetProperty("untrusted").GetProperty("notAllowed").EnumerateArray().Select(a => a.GetString()!));
+        Assert.Null(Text(answer, "recipientAdded"));
+        Assert.Equal(["@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
+    public async Task A_recipient_taken_off_the_list_while_the_draft_is_read_again_is_reported()
+    {
+        await using var session = await StartAsync();
+        var id = await DraftAsync(session, to: ["per@example.com"], cc: ["kari@example.com"]);
+        var answered = false;
+        _answer = _ =>
+        {
+            answered = true;
+            return Accept("Send this email", "per@example.com");
+        };
+        _mail.OnCommand = verb =>
+        {
+            if (answered && verb.Contains("FETCH", StringComparison.OrdinalIgnoreCase))
+            {
+                session.Vault.Update(all => [all[0] with { AllowedRecipients = ["@example.org"] }]);
+            }
+        };
+        var answer = await SendAsync(session, id);
+        Assert.Equal("recipient_not_allowed", Text(answer, "reason"));
+        Assert.Equal(["@example.org"], Allowed(session));
+        AssertNothingSent();
+    }
+
+    [Fact]
     public async Task Only_one_new_recipient_can_be_allowed_at_a_time()
     {
         await using var session = await StartAsync();
@@ -750,12 +843,15 @@ public sealed class SendTests : IAsyncDisposable
         await using var session = await StartAsync();
         var gate = new Gate(session.Vault);
         var account = session.Vault.Load().Accounts[0];
-        gate.AllowRecipient(account, "Per@Example.com");
-        gate.AllowRecipient(account, "per@example.com");
+        Assert.True(gate.AllowRecipient(account, "Per@Example.com", ["kari@example.com"]));
+        Assert.True(gate.AllowRecipient(account, "per@example.com", []));
+
+        // Another recipient of the email is no longer allowed.
+        Assert.False(gate.AllowRecipient(account, "ola@example.com", ["kari@example.net"]));
         Assert.Equal(["kari@example.com", "@example.org", "per@example.com"], Allowed(session));
 
         session.Vault.Update(all => [all[0] with { Capabilities = all[0].Capabilities & ~Capability.Send }]);
-        Assert.Throws<MailError>(() => gate.AllowRecipient(account, "ola@example.com"));
+        Assert.Throws<MailError>(() => gate.AllowRecipient(account, "ola@example.com", []));
         Assert.Equal(3, Allowed(session).Count);
     }
 

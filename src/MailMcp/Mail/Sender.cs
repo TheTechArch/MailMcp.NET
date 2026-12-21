@@ -14,9 +14,10 @@ namespace MailMcp.Mail;
 /// <param name="SentCopy">saved, not_saved_here (the user chose that), failed or unknown.</param>
 /// <param name="Draft">moved_to_trash, still_in_drafts or unknown.</param>
 /// <param name="Refused">Recipients who are not on the list of allowed ones.</param>
+/// <param name="Added">The new recipient the user typed, now on the list, also when the email was not sent after all.</param>
 internal sealed record SendOutcome(
     string Account, string DraftId, SendState State, MailError? Reason, string? MessageId = null, string? SentCopy = null, string? Draft = null,
-    bool Repeated = false, IReadOnlyList<string>? Refused = null);
+    bool Repeated = false, IReadOnlyList<string>? Refused = null, string? Added = null);
 
 /// <param name="Key">Handed to the client and back. It means nothing outside this process.</param>
 /// <param name="Hash">Of the exact message the user is asked about. For the tests; it is not handed out.</param>
@@ -126,9 +127,9 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
                 new("approval_cancelled", "The question was closed without an answer, or could not be shown. The draft is kept. The user can also send it in their mail program."));
         }
 
-        // A setting or a script can accept a question for the user, but it does not type the address.
-        var adding = pending.NewRecipient is { } asked && account.AllowedRecipients?.Allows(asked) != true ? asked : null;
-        if (adding is not null && !IsTyped(typed, adding))
+        // A setting or a script can accept a question for the user, but it does not type the address. The question says
+        // that nothing is sent without it, so that holds also when the address was allowed elsewhere meanwhile.
+        if (pending.NewRecipient is { } asked && !IsTyped(typed, asked))
         {
             return new(account.Alias, draftId, SendState.NotSent, new("recipient_not_confirmed",
                 "The user did not type the new recipient's address, or typed another one. Nothing was sent, and nobody was added to the list. The draft is kept. Ask the user whether to try again."));
@@ -136,7 +137,7 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         // Read again: it may have been changed or deleted while the user was reading the question.
         var outgoing = await LoadAsync(grant, entry, ct);
-        if (Problem(account, entry, outgoing, adding) is { } problem)
+        if (Problem(account, entry, outgoing, pending.NewRecipient) is { } problem)
         {
             return problem;
         }
@@ -147,21 +148,32 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
             throw Changed(null);
         }
 
-        if (adding is not null)
-        {
-            // Saved before sending, as the user asked. Afterwards the account is read again, so that the checks see the change.
-            gate.AllowRecipient(account, adding);
-            (grant, entry) = Own(draftId);
-            account = grant.Account;
-            if (account.Tag != pending.AccountTag || Problem(account, entry, outgoing) is { } after)
-            {
-                throw Changed(null);
-            }
-        }
-
         SubmissionResult result;
+        string? added = null;
         using (log.OneAtATime(account.Tag))
         {
+            if (pending.NewRecipient is { } adding && account.AllowedRecipients?.Allows(adding) != true)
+            {
+                // Only for the question that still counts: not after a no or a newer question in another session.
+                log.DemandCurrent(account.Tag, draftId, outgoing.ContentHash, entry.Created, pending.Question);
+                var others = outgoing.Recipients.Select(r => r.Address).Where(a => !SameAddress(a, adding)).ToList();
+                var allowed = gate.AllowRecipient(account, adding, others);
+
+                // Read again, so that the checks below see the change, and those made elsewhere meanwhile.
+                (grant, entry) = Own(draftId);
+                account = grant.Account;
+                if (!allowed && Problem(account, entry, outgoing, adding) is { } removed)
+                {
+                    return removed;
+                }
+
+                added = allowed ? adding.ToLowerInvariant() : null;
+                if (account.Tag != pending.AccountTag || Problem(account, entry, outgoing) is { } after)
+                {
+                    throw Changed(null);
+                }
+            }
+
             // A process that ends from here on leaves the draft as possibly sent.
             log.Begin(account.Tag, draftId, outgoing.ContentHash, entry.Created, pending.Question);
             result = await Submission.SendAsync(account, message, size, outgoing.Recipients, grant.Recheck, connections.CertificateCheckForTests, ct);
@@ -170,14 +182,14 @@ internal sealed class Sender(Gate gate, Connections connections, Journal journal
 
         if (result.State != SendState.Accepted)
         {
-            return new(account.Alias, draftId, result.State, result.Reason, message.MessageId);
+            return new(account.Alias, draftId, result.State, result.Reason, message.MessageId, Added: added);
         }
 
         // The email is gone. Nothing below may make that look like a failure, and the caller giving up must not stop it.
         using var limited = new CancellationTokenSource(AfterSending);
         var copy = account.Outgoing!.SaveCopy ? await SaveCopyAsync(grant, message, limited.Token) : "not_saved_here";
         var draft = await ClearDraftAsync(account, entry, limited.Token);
-        return new(account.Alias, draftId, SendState.Accepted, null, message.MessageId, copy, draft);
+        return new(account.Alias, draftId, SendState.Accepted, null, message.MessageId, copy, draft, Added: added);
     }
 
     /// <summary>When this fails, the list still says that the draft may have been sent, which is the safe side.</summary>

@@ -385,6 +385,7 @@ internal sealed class MailTools(Gate gate, Connections connections, Journal jour
         messageId = outcome.MessageId,
         sentCopy = outcome.SentCopy,
         draft = outcome.Draft,
+        recipientAdded = outcome.Added,
         untrusted = outcome.Refused is null ? null : new { notAllowed = outcome.Refused },
     };
 

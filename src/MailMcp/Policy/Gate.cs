@@ -67,14 +67,22 @@ public sealed class Gate(IVault vault, string? onlyAccount = null)
     }
 
     /// <summary>
-    /// The user typed this address in the question about sending. Only for the account that was asked about, and only
-    /// while it may still send.
+    /// The user typed this address in the question about sending. Only for the account that was asked about, only
+    /// while it may still send, and only while the other recipients of the email are still allowed.
     /// </summary>
-    internal void AllowRecipient(Account account, string address) => vault.Update(accounts =>
-        accounts.Any(a => a.Tag == account.Tag && a.Capabilities.HasFlag(Capability.Send))
-            ? [.. accounts.Select(a => a.Tag != account.Tag || a.AllowedRecipients?.Allows(address) == true ? a
-                : a with { AllowedRecipients = [.. a.AllowedRecipients ?? [], address.ToLowerInvariant()] })]
-            : throw MailError.Stale());
+    /// <returns>False when another recipient is no longer allowed. Nothing is changed then.</returns>
+    internal bool AllowRecipient(Account account, string address, IReadOnlyList<string> others)
+    {
+        var allowed = true;
+        vault.Update(accounts =>
+        {
+            var now = accounts.FirstOrDefault(a => a.Tag == account.Tag && a.Capabilities.HasFlag(Capability.Send)) ?? throw MailError.Stale();
+            allowed = others.All(o => now.AllowedRecipients?.Allows(o) == true);
+            return !allowed || now.AllowedRecipients?.Allows(address) == true ? accounts
+                : [.. accounts.Select(a => a.Tag == account.Tag ? a with { AllowedRecipients = [.. a.AllowedRecipients ?? [], address.ToLowerInvariant()] } : a)];
+        });
+        return allowed;
+    }
 
     /// <summary>Only the command line asks for this, to test settings that are not saved yet.</summary>
     internal static Grant ForConnectionTest(Account account) => new(account);
